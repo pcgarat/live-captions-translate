@@ -249,16 +249,30 @@ def translator_fingerprint(config: dict[str, Any]) -> tuple[bool, str, str, str]
 
 
 def create_translator(config: dict[str, Any]) -> Translator:
-    """Factory: Null si traducción OFF; si no, el motor que pida `translator_model`."""
+    """Factory: Null si traducción OFF; si no, el motor que pida `translator_model`.
+
+    Si se pide Opus-MT pero el idioma fuente no tiene modelo (p. ej. japonés),
+    se cambia automáticamente a NLLB para que al menos traduzca.
+    """
     if not bool(config.get("translation_enabled", False)):
         return NullTranslator()
     model = str(config.get("translator_model") or DEFAULT_TRANSLATOR_MODEL)
     device = str(config.get("device") or "cuda")
-    if is_opus_mt_model(model):
-        from src.asr.opusmt import MarianCt2Translator
+    source_lang = str(config.get("language") or "en").strip().lower()
 
+    if is_opus_mt_model(model):
+        from src.asr.opusmt import OPUS_MT_REGISTRY, MarianCt2Translator
+
+        if source_lang not in OPUS_MT_REGISTRY:
+            logger.warning(
+                "Sin modelo Opus-MT para %s; usando NLLB para traducción",
+                source_lang,
+            )
+            return NllbCt2Translator(
+                model_id=TRANSLATOR_MODEL_600M, device=device, compute_type="int8"
+            )
         return MarianCt2Translator(
-            source_lang=str(config.get("language") or "en"),
+            source_lang=source_lang,
             device=device,
             compute_type="int8_float16",
         )
