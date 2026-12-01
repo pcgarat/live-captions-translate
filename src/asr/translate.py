@@ -62,6 +62,7 @@ NLLB_LANG_CODES: dict[str, str] = {
     "it": "ita_Latn",
     "pt": "por_Latn",
     "ru": "rus_Cyrl",
+    "ja": "jpn_Jpan",
     "cs": "ces_Latn",
     "pl": "pol_Latn",
 }

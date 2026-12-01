@@ -12,6 +12,7 @@ AVAILABLE_LANGUAGES: dict[str, str] = {
     "it": "Italiano",
     "pt": "Portugués",
     "ru": "Ruso",
+    "ja": "Japonés",
     "cs": "Checo",
     "pl": "Polaco",
 }
