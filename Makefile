@@ -50,7 +50,7 @@ check: test lint ## Tests + lint
 devices: install ## Lista monitores PipeWire/Pulse disponibles
 	$(BIN)/python -c "from src.audio.devices import list_audio_sources; print('\n'.join(f'{s.id}\t{s.label}' for s in list_audio_sources()) or '(ninguno)')"
 
-prefetch-models: install ## Descarga los modelos de los presets de fábrica (~3 GB)
+prefetch-models: install ## Descarga los modelos de los presets de fábrica (~8 GB)
 	$(BIN)/python scripts/prefetch-models.py
 
 config-init: ## Copia config.example.json → config.json si no existe

@@ -194,7 +194,15 @@ def test_prefetch_derives_models_from_factory_presets() -> None:
     import importlib.util
     from pathlib import Path
 
-    from src.asr.opusmt import DE_ES, EN_ES, ITC_ES, SLA_ES, ZLE_ES
+    from src.asr.opusmt import (
+        AR_ES,
+        DE_ES,
+        EN_ES,
+        GMQ_ES,
+        ITC_ES,
+        SLA_ES,
+        ZLE_ES,
+    )
 
     script = Path(__file__).resolve().parent.parent / "scripts" / "prefetch-models.py"
     spec = importlib.util.spec_from_file_location("prefetch_models", script)
@@ -204,8 +212,8 @@ def test_prefetch_derives_models_from_factory_presets() -> None:
 
     whisper, nllb, opus = module.required_models()
     assert whisper == ["large-v3-turbo"]
-    # Ningún preset de fábrica usa NLLB: no hay que bajar 1,4 GB para nada.
-    assert nllb == []
-    # Ocho idiomas con Opus-MT, cinco modelos: fr/it/pt comparten `tc-big-itc-itc` y cs/pl
-    # comparten `tc-big-sla-es`.
-    assert set(opus) == {EN_ES, DE_ES, ITC_ES, ZLE_ES, SLA_ES}
+    # Los idiomas sin Opus-MT (ja/hi/nl/tr/ko) caen a NLLB-600M: si no se precarga, la
+    # primera vez que se eligen se descarga con la ventana bloqueada.
+    assert nllb == [NLLB_600M_CT2_MODEL_ID]
+    # Veintiún idiomas con Opus-MT, siete modelos: las familias comparten directorio.
+    assert set(opus) == {EN_ES, DE_ES, ITC_ES, ZLE_ES, SLA_ES, GMQ_ES, AR_ES}

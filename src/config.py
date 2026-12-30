@@ -826,6 +826,36 @@ def _normalize_app_presets(raw: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _rescue_shadowed_presets(raw: Any) -> tuple[Any, dict[str, str]]:
+    """Renombra los presets propios cuyo id ocupa ahora uno de fábrica.
+
+    Al añadir un idioma nace su `video-xx-es`; si el usuario ya tenía uno con ese
+    nombre, resembrar la fábrica lo borraría. Se distingue de una copia de fábrica
+    por el idioma, que en esos presets es fijo. Devuelve también {id viejo: nuevo}.
+    """
+    if not isinstance(raw, dict):
+        return raw, {}
+    out: dict[Any, Any] = {}
+    renamed: dict[str, str] = {}
+    taken = {str(key).strip().lower() for key in raw} | set(APP_FACTORY_PRESET_IDS)
+    for key, blob in raw.items():
+        name = str(key).strip()
+        factory = APP_FACTORY_PRESET_OVERRIDES.get(name.lower(), {})
+        language = blob.get("language") if isinstance(blob, dict) else None
+        if not language or language == factory.get("language", language):
+            out[key] = blob
+            continue
+        base = new = f"{name}-usuario"
+        suffix = 2
+        while new.lower() in taken:
+            new = f"{base}-{suffix}"
+            suffix += 1
+        taken.add(new.lower())
+        renamed[name.lower()] = new
+        out[new] = blob
+    return out, renamed
+
+
 def _normalize_app_preset_id(
     raw: Any, presets: dict[str, dict[str, Any]]
 ) -> str | None:
@@ -1047,6 +1077,7 @@ def validate_config(
     presets_raw = (
         raw.get("app_presets") if "app_presets" in raw else cfg.get("app_presets")
     )
+    presets_raw, renamed = _rescue_shadowed_presets(presets_raw)
     presets = _normalize_app_presets(presets_raw)
     # Fábrica inmutable: se re-sincroniza siempre desde el catálogo, así que una
     # copia editada de un preset de fábrica en disco no sobrevive a validar.
@@ -1057,6 +1088,7 @@ def validate_config(
     preset_id_raw = (
         raw.get("app_preset") if "app_preset" in raw else cfg.get("app_preset")
     )
+    preset_id_raw = renamed.get(str(preset_id_raw).strip().lower(), preset_id_raw)
     cfg["app_preset"] = _normalize_app_preset_id(preset_id_raw, cfg["app_presets"])
 
     return cfg

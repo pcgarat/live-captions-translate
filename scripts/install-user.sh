@@ -52,7 +52,7 @@ pip install -q -r "$APP_ROOT/requirements.txt"
 if [[ -n "${WLCL_SKIP_MODEL_PREFETCH:-}" ]]; then
   echo "Precarga de modelos saltada (WLCL_SKIP_MODEL_PREFETCH)."
 else
-  echo "Descargando y convirtiendo modelos de los presets (~4 GB de descarga)…"
+  echo "Descargando y convirtiendo modelos de los presets (~8 GB de descarga)…"
   if ! python "$APP_ROOT/scripts/prefetch-models.py"; then
     echo "aviso: falló la precarga de modelos; la app los bajará al usarlos." >&2
   fi

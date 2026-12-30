@@ -1,3 +1,5 @@
+import pytest
+
 from src.asr.streaming import LocalAgreementStreamer
 
 
@@ -93,3 +95,20 @@ def test_devanagari_words_are_not_split_at_combining_marks() -> None:
     assert s.push("मैं हिन्दी बोलता").committed == "मैं"
     r = s.push("मैं हिन्दी बोलता हूँ।")
     assert r.newly_committed == "हिन्दी बोलता"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "committed"),
+    [
+        ("El locuiește într-o", "El locuiește într-un oraș", "El locuiește"),
+        ("Bugün Türkiye", "Bugün Türkiye'nin başkenti", "Bugün"),
+        ("Anem a l’", "Anem a l’escola avui", "Anem a"),
+        ("Ell és intel·", "Ell és intel·ligent i alt", "Ell és"),
+    ],
+)
+def test_words_are_not_split_at_inner_punctuation(
+    first: str, second: str, committed: str
+) -> None:
+    s = LocalAgreementStreamer(agreement_n=2, max_latency_sec=99)
+    s.push(first)
+    assert s.push(second).committed == committed
