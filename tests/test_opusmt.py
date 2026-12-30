@@ -69,7 +69,7 @@ def test_registry_shares_one_model_for_romance_languages() -> None:
     assert OPUS_MT_REGISTRY["de"] is DE_ES
     # fr/it/pt salen del mismo directorio: no hay bilingüe tc-big hacia español.
     assert OPUS_MT_REGISTRY["fr"] is OPUS_MT_REGISTRY["it"] is OPUS_MT_REGISTRY["pt"]
-    assert OPUS_MT_REGISTRY["fr"] is ITC_ES
+    assert all(OPUS_MT_REGISTRY[code] is ITC_ES for code in ("fr", "ca", "gl", "ro"))
     # Solo el multilingüe con varios destinos lleva token; metérselo a un
     # bilingüe (o a un modelo con destino único) degrada la traducción.
     assert ITC_ES.target_token == ">>spa<<"
@@ -78,9 +78,11 @@ def test_registry_shares_one_model_for_romance_languages() -> None:
 
 
 def test_registry_shares_one_model_for_slavic_languages() -> None:
-    assert OPUS_MT_REGISTRY["ru"] is ZLE_ES
+    assert all(OPUS_MT_REGISTRY[code] is ZLE_ES for code in ("ru", "uk"))
     # cs/pl salen del mismo directorio: no hay bilingüe ni familia zlw tc-big.
     assert OPUS_MT_REGISTRY["cs"] is OPUS_MT_REGISTRY["pl"] is SLA_ES
+    other_slavic = ("be", "bg", "hr", "sr", "bs", "sl", "mk")
+    assert all(OPUS_MT_REGISTRY[code] is SLA_ES for code in other_slavic)
     # zle-spa y sla-spa solo traducen a español (destino único): sin token.
     assert ZLE_ES.target_token is None and SLA_ES.target_token is None
 
@@ -156,7 +158,7 @@ def test_factory_returns_marian_for_opus_mt_alias() -> None:
     assert not t.is_loaded
 
 
-@pytest.mark.parametrize("lang", ["ja", "hi"])
+@pytest.mark.parametrize("lang", ["ja", "hi", "nl", "sv", "tr", "ar", "ko"])
 def test_factory_falls_back_to_nllb_without_opus_model(lang: str) -> None:
     t = create_translator(
         {

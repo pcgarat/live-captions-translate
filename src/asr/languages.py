@@ -16,6 +16,22 @@ AVAILABLE_LANGUAGES: dict[str, str] = {
     "hi": "Hindi",
     "cs": "Checo",
     "pl": "Polaco",
+    "ca": "Catalán",
+    "gl": "Gallego",
+    "ro": "Rumano",
+    "uk": "Ucraniano",
+    "be": "Bielorruso",
+    "bg": "Búlgaro",
+    "hr": "Croata",
+    "sr": "Serbio",
+    "bs": "Bosnio",
+    "sl": "Esloveno",
+    "mk": "Macedonio",
+    "nl": "Neerlandés",
+    "sv": "Sueco",
+    "tr": "Turco",
+    "ar": "Árabe",
+    "ko": "Coreano",
 }
 
 

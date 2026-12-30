@@ -58,7 +58,8 @@ DE_ES = OpusMtModel(
     zip_path="deu-spa/opusTCv20210807_transformer-big_2022-07-26.zip",
 )
 # No existe bilingüe tc-big para fr/it/pt→es; el modelo de familia itálica cubre
-# los tres con un solo directorio y mejor calidad que los bilingües base de 2020.
+# los tres (y ca/gl/ro) con un solo directorio y mejor calidad que los bilingües
+# base de 2020.
 ITC_ES = OpusMtModel(
     name="tc-big-itc-itc",
     zip_path="itc-itc/opusTCv20210807_transformer-big_2022-08-10.zip",
@@ -72,14 +73,17 @@ ZLE_ES = OpusMtModel(
 )
 # No existe bilingüe tc-big ni familia eslava occidental (zlw) hacia español; el
 # único tc-big que cubre checo y polaco es el eslavo general, que también sirve
-# ruso pero con algo menos de BLEU que ZLE_ES.
+# para los eslavos del sur (bg/hr/sr/bs/sl/mk), bielorruso y ruso, este último con
+# algo menos de BLEU que ZLE_ES.
 SLA_ES = OpusMtModel(
     name="tc-big-sla-es",
     zip_path="sla-spa/opusTCv20210807_transformer-big_2022-09-15.zip",
 )
 
-# Registro declarativo: añadir un idioma es añadir una fila. fr/it/pt comparten
-# directorio, así que la caché se indexa por nombre de modelo y no por idioma.
+# Registro declarativo: añadir un idioma es añadir una fila. Las familias
+# comparten directorio, así que la caché se indexa por nombre de modelo y no por
+# idioma. El bielorruso va a SLA_ES aunque ZLE_ES también lo cubra: mejor BLEU (47,1
+# frente a 46,3) y traduce palabras sueltas que ZLE_ES solo translitera («Пачакай»).
 OPUS_MT_REGISTRY: dict[str, OpusMtModel] = {
     "en": EN_ES,
     "de": DE_ES,
@@ -89,6 +93,17 @@ OPUS_MT_REGISTRY: dict[str, OpusMtModel] = {
     "ru": ZLE_ES,
     "cs": SLA_ES,
     "pl": SLA_ES,
+    "ca": ITC_ES,
+    "gl": ITC_ES,
+    "ro": ITC_ES,
+    "uk": ZLE_ES,
+    "be": SLA_ES,
+    "bg": SLA_ES,
+    "hr": SLA_ES,
+    "sr": SLA_ES,
+    "bs": SLA_ES,
+    "sl": SLA_ES,
+    "mk": SLA_ES,
 }
 
 REQUIRED_FILES = ("model.bin", "config.json", "source.spm", "target.spm")

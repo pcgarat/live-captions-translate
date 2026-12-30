@@ -66,6 +66,22 @@ NLLB_LANG_CODES: dict[str, str] = {
     "hi": "hin_Deva",
     "cs": "ces_Latn",
     "pl": "pol_Latn",
+    "ca": "cat_Latn",
+    "gl": "glg_Latn",
+    "ro": "ron_Latn",
+    "uk": "ukr_Cyrl",
+    "be": "bel_Cyrl",
+    "bg": "bul_Cyrl",
+    "hr": "hrv_Latn",
+    "sr": "srp_Cyrl",
+    "bs": "bos_Latn",
+    "sl": "slv_Latn",
+    "mk": "mkd_Cyrl",
+    "nl": "nld_Latn",
+    "sv": "swe_Latn",
+    "tr": "tur_Latn",
+    "ar": "arb_Arab",
+    "ko": "kor_Hang",
 }
 
 
@@ -252,7 +268,7 @@ def translator_fingerprint(config: dict[str, Any]) -> tuple[bool, str, str, str]
 def create_translator(config: dict[str, Any]) -> Translator:
     """Factory: Null si traducción OFF; si no, el motor que pida `translator_model`.
 
-    Si se pide Opus-MT pero el idioma fuente no tiene modelo (japonés, hindi),
+    Si se pide Opus-MT pero el idioma fuente no tiene modelo (japonés, árabe…),
     se cambia automáticamente a NLLB para que al menos traduzca.
     """
     if not bool(config.get("translation_enabled", False)):

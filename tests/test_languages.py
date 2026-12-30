@@ -14,6 +14,13 @@ def test_catalog_aligned_with_nllb() -> None:
     assert list(AVAILABLE_LANGUAGES)[:2] == ["en", "es"]
 
 
+def test_every_language_is_known_to_whisper() -> None:
+    """Un código que Whisper no conoce solo fallaría al transcribir."""
+    from faster_whisper.tokenizer import _LANGUAGE_CODES
+
+    assert set(AVAILABLE_LANGUAGES) <= set(_LANGUAGE_CODES)
+
+
 def test_language_label() -> None:
     assert language_label("fr") == "Francés (fr)"
     assert language_label(" FR ") == "Francés (fr)"

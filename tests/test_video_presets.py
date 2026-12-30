@@ -206,6 +206,5 @@ def test_prefetch_derives_models_from_factory_presets() -> None:
     assert whisper == ["large-v3-turbo"]
     # Ningún preset de fábrica usa NLLB: no hay que bajar 1,4 GB para nada.
     assert nllb == []
-    # Ocho idiomas con Opus-MT, cinco modelos: fr/it/pt comparten `tc-big-itc-itc` y cs/pl
-    # comparten `tc-big-sla-es`.
+    # Diecinueve idiomas con Opus-MT, cinco modelos: las familias comparten directorio.
     assert set(opus) == {EN_ES, DE_ES, ITC_ES, ZLE_ES, SLA_ES}

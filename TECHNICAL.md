@@ -64,7 +64,8 @@ Invariantes que el sistema no viola:
 | I7 | Sin `torch` ni `transformers` en el árbol de dependencias | Inferencia y conversión de modelos solo sobre CTranslate2 + numpy |
 
 **Idiomas de origen:** inglés, español, francés, alemán, italiano, portugués, ruso, japonés,
-hindi, checo y polaco. **Destino de traducción:** español.
+hindi, checo, polaco, catalán, gallego, rumano, ucraniano, bielorruso, búlgaro, croata,
+serbio, bosnio, esloveno, macedonio, neerlandés, sueco, turco, árabe y coreano. **Destino de traducción:** español.
 
 ---
 
@@ -443,12 +444,12 @@ El destino es `$XDG_DATA_HOME/whisper-live-captions/opus-mt`, redirigible con
 | --- | --- | --- |
 | `tc-big-en-es` | inglés | — (bilingüe) |
 | `tc-big-de-es` | alemán | — (bilingüe) |
-| `tc-big-itc-itc` | francés, italiano, portugués | `>>spa<<` (multilingüe) |
-| `tc-big-zle-es` | ruso | — (destino único) |
-| `tc-big-sla-es` | checo, polaco | — (destino único) |
+| `tc-big-itc-itc` | francés, italiano, portugués, catalán, gallego, rumano | `>>spa<<` (multilingüe) |
+| `tc-big-zle-es` | ruso, ucraniano | — (destino único) |
+| `tc-big-sla-es` | checo, polaco, bielorruso, búlgaro, croata, serbio, bosnio, esloveno, macedonio | — (destino único) |
 
 El registro es declarativo: añadir un idioma es añadir una fila. La caché se indexa por
-nombre de modelo y no por idioma, porque fr/it/pt comparten directorio. El token de
+nombre de modelo y no por idioma, porque cada familia comparte directorio. El token de
 destino solo se inyecta en los modelos multilingües: metérselo a un bilingüe degrada la
 salida.
 
@@ -463,8 +464,8 @@ sistemática: `sì` → «¿Qué?», `yeah` → «- ¿Qué?», `espera` → «¿
 Opus-MT sale limpio, ocupa ~0,3 GB de VRAM frente a ~2 GB y decodifica en 8 ms frente a 49
 (medido en RTX 4060). NLLB-200 sigue seleccionable, con la limitación de licencia de la §16.
 
-Japonés e hindi no tienen `tc-big` hacia español: aunque el motor elegido sea Opus-MT,
-`create_translator()` usa NLLB-600M para ellos. `make prefetch-models` no lo descarga; se
+Japonés, hindi, neerlandés, sueco, turco, árabe y coreano no tienen modelo en el registro
+Opus-MT: aunque sea el motor elegido, `create_translator()` usa NLLB-600M para ellos. `make prefetch-models` no lo descarga; se
 baja en el primer uso.
 
 ### 8.3 Precarga
@@ -731,7 +732,7 @@ la terminal.
 
 ### Presets de vídeo
 
-Once presets, uno por idioma de origen, todos con salida en español salvo el propio
+Veintisiete presets, uno por idioma de origen, todos con salida en español salvo el propio
 español. Fijan `large-v3-turbo` en `int8_float16`, sticky `committed`, sin parciales y una
 sola línea en pantalla.
 
@@ -742,11 +743,20 @@ sola línea en pantalla.
 | `video-de-es` | alemán | | `video-cs-es` | checo |
 | `video-it-es` | italiano | | `video-pl-es` | polaco |
 | `video-ja-es` | japonés (NLLB-600M) | | `video-hi-es` | hindi (NLLB-600M) |
+| `video-ca-es` | catalán | | `video-gl-es` | gallego |
+| `video-ro-es` | rumano | | `video-uk-es` | ucraniano |
+| `video-be-es` | bielorruso | | `video-bg-es` | búlgaro |
+| `video-hr-es` | croata | | `video-sr-es` | serbio |
+| `video-bs-es` | bosnio | | `video-sl-es` | esloveno |
+| `video-mk-es` | macedonio | | `video-nl-es` | neerlandés (NLLB-600M) |
+| `video-sv-es` | sueco (NLLB-600M) | | `video-tr-es` | turco (NLLB-600M) |
+| `video-ar-es` | árabe (NLLB-600M) | | `video-ko-es` | coreano (NLLB-600M) |
 | `video-es` | español (solo transcribe) | | | |
 
 `video-es` detecta que origen y destino coinciden y **no carga el traductor**. Los pares
-en/de/fr/it/pt están medidos en RTX 4060; ru/cs/pl usan el mismo motor y catálogo sin
-medición propia en ese hardware, y ja/hi traducen con NLLB-600M (§8.2).
+en/de/fr/it/pt están medidos en RTX 4060; el resto de idiomas con Opus-MT usan el mismo
+motor y catálogo sin medición propia en ese hardware, y ja/hi/nl/sv/tr/ar/ko traducen con
+NLLB-600M (§8.2).
 
 ---
 
