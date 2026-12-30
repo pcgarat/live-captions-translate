@@ -20,3 +20,7 @@ class CaptionUpdate:
     # `translated_text`) fija antes su versión definitiva, aunque sea más corta. Cada
     # línea se cierra con su propio update: la traducción llega después que el original.
     reset_display: bool = False
+    # Fin de la detección de idioma con ese id; `detected_language` es None si no se
+    # reconoció ninguno.
+    detection_id: int | None = None
+    detected_language: str | None = None

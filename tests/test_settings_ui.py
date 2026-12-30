@@ -468,6 +468,12 @@ class _FakeAppPresetController:
         )
         settings_dlg.reload_from_config(self.cfg)
 
+    def reload_app_preset_from_settings(self, dlg: SettingsDialog) -> None:
+        from src.config import reload_app_preset
+
+        self.cfg = reload_app_preset(self.cfg)
+        dlg.reload_from_config(self.cfg)
+
     def delete_app_preset_from_settings(self, settings_dlg) -> None:
         self.deleted += 1
         from src.config import delete_app_preset

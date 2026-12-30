@@ -57,7 +57,7 @@ Invariantes que el sistema no viola:
 | --- | --- | --- |
 | I1 | Ninguna inferencia corre en el hilo de Qt | Toda comunicación cruza una `queue.Queue` drenada por timer |
 | I2 | El audio nunca toca el disco | No hay WAV temporales por chunk; solo `ndarray` bajo lock |
-| I3 | El idioma de origen lo fija el usuario | No hay auto-detect; `task` es siempre `transcribe` |
+| I3 | El idioma de origen solo cambia al arrancar o por acción del usuario | Detección puntual (arranque y botón), nunca continua; `task` es siempre `transcribe` |
 | I4 | El ASR nunca espera al traductor | El origen se pinta al instante; el destino llega después o se descarta |
 | I5 | Un texto confirmado no se re-traduce entero | Reutilización de prefijos por checkpoints |
 | I6 | El buffer de audio está acotado | Trim periódico con reseteo coordinado de streamer y estado de traducción |
@@ -190,7 +190,7 @@ diseño:
 | Parámetro | Valor | Razón |
 | --- | --- | --- |
 | `task` | `transcribe` | La traducción es un motor aparte, nunca `task=translate` |
-| `language` | forzado desde config | Sin auto-detect: elimina saltos de idioma espurios |
+| `language` | forzado desde config | La detección es un paso previo aparte: evita saltos de idioma espurios |
 | `condition_on_previous_text` | `True` | Coherencia entre inferencias de la ventana creciente |
 | `without_timestamps` | `True` | No se consumen timestamps; ahorra decodificación |
 | `vad_filter` | según `use_vad` | Filtrado de silencio delegado a faster-whisper |
@@ -580,6 +580,8 @@ Clamps: `beam_size` ∈ [1, 8], `length_penalty` ∈ [0.6, 1.5],
 | `window_*` | 900×170 | Ancho 300–2400, alto 48–1600 |
 | `settings_window_*` | 858×920 | Ancho 520–2000, alto 640–1600 |
 | `app_preset` / `app_presets` | `video-en-es` | Preset activo y mapa de snapshots |
+| `app_preset_keys` | `null` | Claves cargadas del preset activo si lo eligió la detección de idioma; `null` = todas |
+| `language_presets` | `{}` | Último preset usado con cada idioma |
 
 La familia tipográfica se interpola en QSS, así que se sanea: máximo 64 caracteres y
 prohibidos `"`, `'`, `;`, `{`, `}`, que podrían cerrar la declaración o el bloque.

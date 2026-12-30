@@ -4,6 +4,10 @@ import numpy as np
 
 from src.asr.phrases import Word
 
+_SAMPLE_RATE = 16000
+# Sin VAD, por debajo de este nivel no suena nada (−60 dBFS).
+_SILENCE_RMS = 1e-3
+
 
 class WhisperEngine:
     def __init__(
@@ -45,6 +49,26 @@ class WhisperEngine:
                     f"Detalle: {exc}"
                 ) from exc
             raise
+
+    def speech_only(self, audio: np.ndarray) -> np.ndarray:
+        """El audio sin silencios; vacío si no habla nadie."""
+        if not audio.size:
+            return audio
+        if not self.use_vad:
+            rms = float(np.sqrt(np.mean(np.square(audio))))
+            return audio if rms > _SILENCE_RMS else audio[:0]
+        from faster_whisper.vad import get_speech_timestamps
+
+        spans = get_speech_timestamps(audio, sampling_rate=_SAMPLE_RATE)
+        if not spans:
+            return audio[:0]
+        return np.concatenate([audio[s["start"] : s["end"]] for s in spans])
+
+    def language_probs(self, speech: np.ndarray) -> dict[str, float]:
+        if self._model is None:
+            raise RuntimeError("El modelo ASR no está cargado. Llama a load() antes.")
+        _language, _prob, probs = self._model.detect_language(speech)
+        return dict(probs)
 
     def transcribe(self, audio: np.ndarray) -> str:
         if self._model is None:

@@ -8,7 +8,7 @@ description: Guía para añadir traducción a español y multi-idioma en whisper
 ## Antes de codear
 
 1. Confirmar intent + escribir **spec nuevo** (no improvisar sobre fase 1).
-2. Idioma fuente: **sigue siendo manual** (no auto-detect salvo spec explícito).
+2. Idioma fuente: manual, o detectado al arrancar / con el botón del overlay (spec fase 2.14); nunca auto-detect continuo.
 3. Traducción **100 % local** (sin APIs cloud).
 
 ## Diseño preferido

@@ -1180,7 +1180,7 @@ class SettingsDialog(QtWidgets.QDialog):
         preset_id = self._config.get("app_preset")
         if not preset_id:
             return
-        self._controller.apply_app_preset_from_settings(str(preset_id), self)
+        self._controller.reload_app_preset_from_settings(self)
 
     def _delete_app_preset(self) -> None:
         if self._controller is None:
@@ -1435,9 +1435,8 @@ class SettingsDialog(QtWidgets.QDialog):
         for domain in domains:
             if domain == DOMAIN_APP:
                 if self._controller is not None:
-                    preset_id = self._active_preset_id(DOMAIN_APP)
-                    if preset_id:
-                        self._controller.apply_app_preset_from_settings(preset_id, self)
+                    if self._active_preset_id(DOMAIN_APP):
+                        self._controller.reload_app_preset_from_settings(self)
             elif domain == DOMAIN_LATENCY:
                 self._load_latency_preset_into_sliders(self._current_mode())
             else:

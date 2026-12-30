@@ -55,7 +55,7 @@ make run
 La primera vez prepara el entorno virtual y baja lo necesario. Cuando arranque:
 
 1. Reproduce audio en cualquier app.
-2. Abre ⚙, elige el monitor de salida (`*.monitor`) y el idioma de origen.
+2. Abre ⚙ y elige el monitor de salida (`*.monitor`). El idioma se detecta al arrancar; 🌐 lo vuelve a detectar cuando cambies de vídeo.
 3. Activa la traducción si quieres la segunda línea en español.
 4. Arrastra el overlay donde te resulte cómodo.
 

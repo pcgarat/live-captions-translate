@@ -10,7 +10,7 @@ alwaysApply: true
 - App **in-process** (arquitectura B): una sola app Python. **No** montar WhisperLive server/cliente.
 - ASR: `faster-whisper` en CUDA. UI: PyQt6 overlay.
 - Audio: monitor PipeWire/Pulse (`*.monitor`), PCM 16 kHz mono **en memoria** (nunca WAV temporales por chunk).
-- Idioma: lo elige el usuario. **Prohibido** auto-detect salvo decisión explícita en un spec nuevo.
+- Idioma: lo elige el usuario, o se detecta **solo** al arrancar y al pulsar el botón del overlay (spec fase 2.14). **Prohibido** el auto-detect continuo.
 
 ## Fuentes de verdad
 
