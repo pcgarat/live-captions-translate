@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -128,6 +129,15 @@ def _common_prefix(strings: list[str]) -> str:
     return prefix
 
 
+def _is_word_char(char: str) -> bool:
+    """Alfanumérico o marca combinante.
+
+    En devanagari las vocales dependientes y el virama («ी», «्») son marcas, no
+    letras: con solo `isalnum()` se confirmaría «हिन्द» a mitad de «हिन्दी».
+    """
+    return char.isalnum() or unicodedata.category(char).startswith("M")
+
+
 def _safe_commit_prefix(prefix: str, hypotheses: list[str]) -> str:
     """Evita confirmar a mitad de palabra; conserva palabras completas acordadas."""
     if not prefix:
@@ -140,7 +150,7 @@ def _safe_commit_prefix(prefix: str, hypotheses: list[str]) -> str:
         rest = hyp[len(prefix) :]
         if not rest:
             continue
-        if prefix[-1].isalnum() and rest[0].isalnum():
+        if _is_word_char(prefix[-1]) and _is_word_char(rest[0]):
             cut_mid_word = True
             break
 

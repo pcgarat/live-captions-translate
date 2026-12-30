@@ -67,7 +67,7 @@ make install-user
 
 ## Idiomas
 
-Origen: inglés, español, francés, alemán, italiano, portugués, ruso, checo y polaco.  
+Origen: inglés, español, francés, alemán, italiano, portugués, ruso, japonés, hindi, checo y polaco.  
 Destino de traducción: español.
 
 ## Por qué es distinto

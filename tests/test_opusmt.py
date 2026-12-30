@@ -90,7 +90,7 @@ def test_required_models_dedupes() -> None:
     assert required_models(["en", "fr", "de", "it", "pt"]) == [EN_ES, ITC_ES, DE_ES]
     assert required_models(["cs", "pl"]) == [SLA_ES]
     # Idiomas sin modelo (o vacíos) no rompen ni cuelan entradas.
-    assert required_models(["es", "", "ja"]) == []
+    assert required_models(["es", "", "ja", "hi"]) == []
     assert required_models() == [EN_ES, DE_ES, ITC_ES, ZLE_ES, SLA_ES]
 
 
@@ -154,6 +154,19 @@ def test_factory_returns_marian_for_opus_mt_alias() -> None:
     assert isinstance(t, MarianCt2Translator)
     assert t.source_lang == "fr"
     assert not t.is_loaded
+
+
+@pytest.mark.parametrize("lang", ["ja", "hi"])
+def test_factory_falls_back_to_nllb_without_opus_model(lang: str) -> None:
+    t = create_translator(
+        {
+            "translation_enabled": True,
+            "translator_model": TRANSLATOR_MODEL_OPUS_MT,
+            "language": lang,
+            "device": "cpu",
+        }
+    )
+    assert isinstance(t, NllbCt2Translator)
 
 
 def test_factory_still_returns_nllb_when_asked() -> None:
