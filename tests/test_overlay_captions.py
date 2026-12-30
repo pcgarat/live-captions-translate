@@ -264,18 +264,39 @@ def test_new_segment_keeps_old_translation_until_ready(
         )
     )
     ov._poll_queue()
+    # Cierre de la frase: cada línea con su propio update.
+    q.put(
+        CaptionUpdate(
+            text="Old",
+            is_final=True,
+            language="en",
+            ts_mono=now,
+            seq=2,
+            reset_display=True,
+        )
+    )
+    q.put(
+        CaptionUpdate(
+            text="Old",
+            is_final=True,
+            language="en",
+            ts_mono=now,
+            translated_text="Viejo",
+            seq=2,
+            reset_display=True,
+        )
+    )
     q.put(
         CaptionUpdate(
             text="Brand new",
             is_final=True,
             language="en",
             ts_mono=now,
-            seq=2,
+            seq=3,
             translation_append=False,
         )
     )
     ov._poll_queue()
-    # Sin prefijo común: no borra scrollback; la divergencia abre frase nueva.
     assert ov._final_text == "Old Brand new"
     assert ov._translated_text == "Viejo"
     q.put(
@@ -285,7 +306,7 @@ def test_new_segment_keeps_old_translation_until_ready(
             language="en",
             ts_mono=now,
             translated_text="Nuevo",
-            seq=2,
+            seq=3,
             translation_append=False,
         )
     )
@@ -466,14 +487,14 @@ def test_allow_rewrite_false_skips_tx_for_ignored_en_rewrite(
     ov.close()
 
 
-def test_divergent_without_prefix_appends_scrollback(
+def test_divergent_without_prefix_replaces_open_phrase(
     qapp: QtWidgets.QApplication,
 ) -> None:
     ov, q = _overlay(qapp)
     now = time.monotonic()
     q.put(
         CaptionUpdate(
-            text="Long confirmed monologue about cats",
+            text="Officers entered the yard",
             is_final=True,
             language="en",
             ts_mono=now,
@@ -483,7 +504,7 @@ def test_divergent_without_prefix_appends_scrollback(
     ov._poll_queue()
     q.put(
         CaptionUpdate(
-            text="Dogs are great pets",
+            text="Soon, officers entered the yard",
             is_final=True,
             language="en",
             ts_mono=now,
@@ -491,10 +512,9 @@ def test_divergent_without_prefix_appends_scrollback(
         )
     )
     ov._poll_queue()
-    assert ov._final_text == (
-        "Long confirmed monologue about cats Dogs are great pets"
-    )
-    assert ov._phrase_final == "Dogs are great pets"
+    # Whisper corrige la primera palabra: es la misma frase, no otra que añadir.
+    assert ov._final_text == "Soon, officers entered the yard"
+    assert ov._phrase_final == "Soon, officers entered the yard"
     ov.close()
 
 
@@ -1565,3 +1585,35 @@ def test_appearance_and_geometry_survive_restart(
     assert "#ffee00" in ov2.styleSheet()
     assert ov2._caption_h_align() == QtCore.Qt.AlignmentFlag.AlignHCenter
     ov2.close()
+
+
+@pytest.mark.parametrize(
+    ("allow", "final", "shown", "shown_es"),
+    [
+        (False, "He sawed the board.", "I saw the bear", "Vi al oso"),
+        (False, "I saw the bear.", "I saw the bear.", "Vi al oso."),
+        (True, "He sawed the board.", "He sawed the board.", "Serró la tabla."),
+    ],
+)
+def test_phrase_close_respects_allow_rewrite(
+    qapp: QtWidgets.QApplication, allow: bool, final: str, shown: str, shown_es: str
+) -> None:
+    ov, q = _overlay(qapp, cfg={"captions_allow_rewrite": allow})
+    final_es = "Vi al oso." if final.startswith("I saw") else "Serró la tabla."
+    common = {"is_final": True, "language": "en", "ts_mono": 1.0}
+    q.put(CaptionUpdate(text="I saw the bear", seq=1, **common))
+    q.put(
+        CaptionUpdate(
+            text="I saw the bear", seq=1, translated_text="Vi al oso", **common
+        )
+    )
+    q.put(CaptionUpdate(text=final, seq=2, reset_display=True, **common))
+    q.put(
+        CaptionUpdate(
+            text=final, seq=2, translated_text=final_es, reset_display=True, **common
+        )
+    )
+    ov._poll_queue()
+    assert ov._final_text == shown
+    assert ov._translated_text == shown_es
+    ov.close()

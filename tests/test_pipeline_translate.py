@@ -441,15 +441,22 @@ def test_tx_worker_does_not_starve_under_continuous_newer() -> None:
     pipeline.stop()
 
 
-def test_plan_sticky_reuses_prefix_on_tail_rewrite() -> None:
+def test_plan_sticky_reuses_complete_sentences_only() -> None:
     cps = [
-        TxCheckpoint("Hello", "ES:Hello"),
-        TxCheckpoint("Hello word", "ES:Hello ES:word"),
+        TxCheckpoint("Hello there.", "ES:Hello there."),
+        TxCheckpoint("Hello there. How", "ES:Hello there. ES:How"),
     ]
-    plan = plan_sticky_translation(cps, "Hello world")
-    assert plan.to_translate == "world"
-    assert plan.es_prefix == "ES:Hello"
+    plan = plan_sticky_translation(cps, "Hello there. How are you")
+    assert plan.to_translate == "How are you"
+    assert plan.es_prefix == "ES:Hello there."
     assert plan.emit_es is None
+
+
+def test_plan_sticky_does_not_split_a_sentence() -> None:
+    """Traducir «world» suelto y pegarlo detrás de «Hello» da español roto."""
+    plan = plan_sticky_translation([TxCheckpoint("Hello", "ES:Hello")], "Hello world")
+    assert plan.to_translate == "Hello world"
+    assert plan.es_prefix is None
 
 
 def test_plan_sticky_exact_checkpoint_skips_translate() -> None:
@@ -472,16 +479,16 @@ def test_sticky_committed_does_not_retranslate_prefix() -> None:
         }
     )
     pipeline = AsrPipeline(cfg, q, translator=t)
-    pipeline._emit_committed("Hello", language="en", now=1.0)
+    pipeline._emit_committed("Hello there.", language="en", now=1.0)
     pipeline.flush_translations()
-    pipeline._emit_committed("Hello word", language="en", now=2.0)
+    pipeline._emit_committed("Hello there. How word", language="en", now=2.0)
     pipeline.flush_translations()
     t.calls.clear()
 
-    pipeline._emit_committed("Hello world", language="en", now=3.0)
+    pipeline._emit_committed("Hello there. How world", language="en", now=3.0)
     pipeline.flush_translations()
 
-    assert [c[0] for c in t.calls] == ["world"]
+    assert [c[0] for c in t.calls] == ["How world"]
     tx = []
     while True:
         try:
@@ -490,7 +497,7 @@ def test_sticky_committed_does_not_retranslate_prefix() -> None:
             break
         if item.translated_text is not None:
             tx.append(item)
-    assert tx[-1].translated_text == "ES:Hello ES:world"
+    assert tx[-1].translated_text == "ES:Hello there. ES:How world"
     assert tx[-1].translation_append is False
     pipeline.stop()
 

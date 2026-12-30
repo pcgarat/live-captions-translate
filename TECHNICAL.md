@@ -178,7 +178,7 @@ poll():
 Esto no es una ventana deslizante clásica: cada entrega es un **prefijo acumulado** cada
 vez más largo del audio reciente. Es lo que permite que Whisper reescriba su propia
 hipótesis con más contexto, y también lo que hace que el coste por inferencia crezca
-monótonamente hasta el trim.
+monótonamente hasta que se cierra la frase.
 
 ---
 
@@ -212,20 +212,27 @@ flowchart TD
     G -->|sí| H["_emit_committed(committed)<br/>seq++ · encola traducción"]
     G -->|no| I{"partial y show_partials"}
     I -->|sí| J["_emit_partial(committed + ' ' + partial)"]
-    H --> L{"buffer > buffer_trimming_sec<br/>Y hay committed"}
+    H --> L{"oración completa (≥ 6 s de audio)<br/>o 2 s sin cambios<br/>o buffer > buffer_trimming_sec"}
     I -->|no| L
     J --> L
     L -->|no| A
-    L -->|sí| M["keep = min(8 s, trim/2)<br/>clear + rewrite cola"]
+    L -->|sí| M["transcribe_words(audio)<br/>descarta el audio hasta el corte"]
     M --> N["streamer.reset()<br/>_last_committed = ''<br/>_last_ui_committed = ''"]
-    N --> O["checkpoints TX = []<br/>job pendiente = None"]
-    O --> P["CaptionUpdate(reset_display=True)"] --> A
+    N --> O["job de cierre: traduce la frase entera<br/>sustituye al pendiente"]
+    O --> P["CaptionUpdate(texto definitivo, reset_display=True)<br/>+ resto como frase nueva"] --> A
 ```
 
-El trim es el punto más delicado del pipeline: recorta el audio, resetea el streamer,
-invalida el estado de traducción y avisa al overlay **en la misma sección crítica lógica**.
-Si alguno de esos cuatro se desincronizara, el sistema emitiría deltas contra una base que
-ya no existe.
+El cierre de frase es el punto más delicado del pipeline. `src/asr/phrases.py` decide el
+corte con los tiempos por palabra de una segunda inferencia, que solo se hace en ese
+momento. Se descarta **exactamente** el audio cuyo texto ya es definitivo: conservar de más
+haría que Whisper lo transcribiera otra vez y saliera duplicado en pantalla.
+
+- El corte va tras la última oración que tenga al menos 1 s de audio detrás. El punto del
+  borde no cuenta: Whisper se lo pone a cualquier audio truncado.
+- Con el buffer lleno y sin oración cerrada, se corta en la pausa más larga de la segunda
+  mitad.
+- La frase cerrada se traduce entera, oración a oración, en un job que el coalescing nunca
+  descarta. Por eso la línea traducida se cierra con su propio `CaptionUpdate`.
 
 ---
 
@@ -322,12 +329,12 @@ Funciones puras, sin estado ni I/O, cubiertas por tests sin GPU:
 | Planificador | Entrada | Salida |
 | --- | --- | --- |
 | `plan_off_translation(last_src, text)` | Último origen traducido | Si `text` extiende a `last_src`, devuelve el delta con `append=True`; si no, el texto entero |
-| `plan_sticky_translation(checkpoints, text)` | Lista de `TxCheckpoint(src, es)` | Busca el checkpoint más largo que sea prefijo de `text`. Coincidencia exacta → reemisión sin decodificar. Prefijo parcial → traduce solo el resto y concatena con `es_prefix` |
+| `plan_sticky_translation(checkpoints, text)` | Lista de `TxCheckpoint(src, es)` | Busca el checkpoint más largo formado por **oraciones completas** de `text`. Coincidencia exacta → reemisión sin decodificar. Si no, traduce desde la primera oración sin checkpoint y concatena con `es_prefix`. Nunca parte una oración: traducir los trozos por separado da español roto |
 
 Un `TxCheckpoint` es un par (tramo de origen ya traducido, su traducción). Tras cada
 emisión, `_advance_tx_state()` poda los checkpoints que han dejado de ser prefijo del
-texto vigente e inserta el nuevo. Esto es lo que convierte una frase que crece palabra a
-palabra en una secuencia de decodificaciones cortas en lugar de N traducciones completas.
+texto vigente e inserta el nuevo. Así, las oraciones ya terminadas no se vuelven a
+traducir mientras crece la siguiente.
 
 ### 6.3 Anti-starvation
 
@@ -369,7 +376,7 @@ translated_text      destino; None = no tocar la línea traducida
 seq                  identificador monotónico por confirmación
 translation_append   True = delta a concatenar, no reemplazo
 notice               aviso operativo (p. ej. degradación a CPU)
-reset_display        True tras trim de buffer o cambio de frase
+reset_display        cierra la frase; con texto (o traducción) fija antes su versión definitiva
 ```
 
 ### 7.2 Arbitraje por `seq`
@@ -857,7 +864,7 @@ Los commits siguen Conventional Commits con el cuerpo en español.
 2. **Whisper no traduce nunca.** `task` es siempre `transcribe`, incluso con origen y
    destino distintos. El español lo produce el motor de traducción, o es passthrough.
 3. **Ventana creciente, no sliding window.** Cada inferencia ve casi todo el ring hasta el
-   trim, de modo que el coste en GPU crece de forma monótona dentro de cada ciclo.
+   cierre de frase, de modo que el coste en GPU crece dentro de cada ciclo.
 4. **Los knobs de latencia de primer nivel son espejos.** La fuente efectiva es el perfil
    del modo activo.
 5. **El entorno Qt importa.** Arrancar siempre por `make run` o por el lanzador instalado;
