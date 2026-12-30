@@ -1241,17 +1241,6 @@ class SubtitleOverlay(QtWidgets.QWidget):
         if self.on_restart_pipeline is not None:
             self.on_restart_pipeline()
 
-    @staticmethod
-    def _common_word_prefix(left: str, right: str) -> str:
-        words_l = left.split()
-        words_r = right.split()
-        shared: list[str] = []
-        for a, b in zip(words_l, words_r):
-            if a != b:
-                break
-            shared.append(a)
-        return " ".join(shared)
-
     def _replace_phrase_suffix(
         self, display: str, old_phrase: str, new_phrase: str
     ) -> str:
@@ -1304,17 +1293,13 @@ class SubtitleOverlay(QtWidgets.QWidget):
         elif self._phrase_translated.startswith(text):
             # Anti-shrink de la frase ES actual.
             pass
-        elif self._allow_rewrite() and self._common_word_prefix(
-            self._phrase_translated, text
-        ):
-            # Misma enunciación corregida: sustituye solo la frase actual.
+        elif self._allow_rewrite():
+            # Las frases las delimita `reset_display`: aunque cambie desde la primera
+            # palabra, es la misma frase corregida. Añadirla la mostraría dos veces.
             self._translated_text = self._replace_phrase_suffix(
                 self._translated_text, self._phrase_translated, text
             )
             self._phrase_translated = text
-        elif self._allow_rewrite():
-            # Hipótesis nueva sin solape: no borrar scrollback; nueva frase.
-            self._begin_translated_phrase(text)
         self._translated_text = self._trim_display(self._translated_text)
 
     def _apply_final_text(self, text: str) -> bool:
@@ -1337,18 +1322,36 @@ class SubtitleOverlay(QtWidgets.QWidget):
             return False
         if not self._allow_rewrite():
             return False
-        if self._common_word_prefix(self._phrase_final, text):
-            # Corrección de la misma frase (comparten prefijo de palabras).
-            self._final_text = self._replace_phrase_suffix(
-                self._final_text, self._phrase_final, text
-            )
-            self._phrase_final = text
-            self._final_text = self._trim_display(self._final_text)
-            return self._final_text != before
-        # Commit divergente (p. ej. force-commit del streamer): el scrollback
-        # se conserva y el texto nuevo empieza otra frase.
-        self._begin_final_phrase(text)
+        # Corrección de la frase en curso, aunque cambie desde la primera palabra: las
+        # frases las delimita `reset_display`.
+        self._final_text = self._trim_display(
+            self._replace_phrase_suffix(self._final_text, self._phrase_final, text)
+        )
+        self._phrase_final = text
         return self._final_text != before
+
+    def _can_close_with(self, shown: str, text: str) -> bool:
+        """Sin «Permitir corrección», el texto definitivo solo puede alargar lo visto."""
+        return self._allow_rewrite() or text.startswith(shown)
+
+    def _close_final_phrase(self, text: str) -> None:
+        if self._can_close_with(self._phrase_final, text):
+            self._final_text = self._trim_display(
+                self._replace_phrase_suffix(self._final_text, self._phrase_final, text)
+            )
+        self._phrase_final = ""
+        self._partial_text = ""
+        self._pending_new_phrase = True
+
+    def _close_translated_phrase(self, text: str) -> None:
+        # Vacío = la traducción falló: se queda lo que hubiera en pantalla.
+        if text and self._can_close_with(self._phrase_translated, text):
+            self._translated_text = self._trim_display(
+                self._replace_phrase_suffix(
+                    self._translated_text, self._phrase_translated, text
+                )
+            )
+        self._phrase_translated = ""
 
     def _should_apply_translation(self, item_text: str, *, final_changed: bool) -> bool:
         if self._phrase_final == item_text or final_changed:
@@ -1380,6 +1383,15 @@ class SubtitleOverlay(QtWidgets.QWidget):
                 item = self.text_queue.get_nowait()
             except queue.Empty:
                 break
+            if item.reset_display and item.translated_text is not None:
+                self._close_translated_phrase(item.translated_text)
+                updated = True
+                continue
+            if item.reset_display and item.text:
+                self._close_final_phrase(item.text)
+                self._caption_seq = max(self._caption_seq, item.seq)
+                updated = True
+                continue
             if item.reset_display:
                 self._partial_text = ""
                 self._phrase_final = ""

@@ -4,10 +4,21 @@ import logging
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from src.asr.engine import WhisperEngine
+from src.asr.phrases import (
+    MIN_PHRASE_SEC,
+    STALL_SEC,
+    cut_time,
+    find_cut,
+    join_words,
+    split_sentences,
+)
 from src.asr.streaming import LocalAgreementStreamer
 from src.asr.translate import Translator, create_translator, translator_fingerprint
 from src.asr.types import CaptionUpdate
@@ -31,6 +42,8 @@ class _TxJob:
     language: str
     is_partial: bool = False
     gen: int = 0
+    # Traducción definitiva de una frase cerrada: nunca se descarta por coalescing.
+    closes_phrase: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,10 +63,16 @@ class StickyPlan:
 def plan_sticky_translation(
     checkpoints: list[TxCheckpoint], text: str
 ) -> StickyPlan:
-    """Planifica qué traducir reutilizando el checkpoint-prefijo más largo."""
+    """Planifica qué traducir reutilizando el checkpoint-prefijo más largo.
+
+    Solo se reutilizan oraciones completas: traducir suelto el resto de una oración
+    y pegarlo detrás da español roto («Los» + «La ONU también» + «esperanzas de»).
+    """
+    sentences = split_sentences(text)
+    reusable = {" ".join(sentences[: i + 1]) for i in range(len(sentences))}
     best: TxCheckpoint | None = None
     for cp in checkpoints:
-        if text.startswith(cp.src) and (
+        if cp.src in reusable and (
             best is None or len(cp.src) >= len(best.src)
         ):
             best = cp
@@ -135,6 +154,10 @@ class AsrPipeline:
         self._tx_pending_lock = threading.Lock()
         self._tx_pending_cv = threading.Condition(self._tx_pending_lock)
         self._tx_pending: _TxJob | None = None
+        self._tx_closing: deque[_TxJob] = deque()
+        self._stall_hypothesis = ""
+        self._stall_since = 0.0
+        self._empty_since: float | None = None
         self._tx_busy = False
         self._tx_job_gen = 0
         self._last_tx_committed = ""
@@ -179,6 +202,9 @@ class AsrPipeline:
             self._last_tx_committed = ""
             self._tx_checkpoints = []
             self._tx_pending = None
+            self._tx_closing.clear()
+        self._stall_hypothesis = ""
+        self._empty_since = None
         self._ensure_tx_worker()
         self._thread = threading.Thread(
             target=self._loop, name="asr-pipeline", daemon=True
@@ -311,6 +337,7 @@ class AsrPipeline:
         self._tx_stop.set()
         with self._tx_pending_cv:
             self._tx_pending = None
+            self._tx_closing.clear()
             self._tx_pending_cv.notify_all()
         if self._tx_thread is not None:
             self._tx_thread.join(timeout=timeout)
@@ -327,8 +354,14 @@ class AsrPipeline:
                 language=job.language,
                 is_partial=job.is_partial,
                 gen=self._tx_job_gen,
+                closes_phrase=job.closes_phrase,
             )
-            self._tx_pending = scheduled
+            if scheduled.closes_phrase:
+                # El pendiente era de esta misma frase: el cierre lo sustituye.
+                self._tx_pending = None
+                self._tx_closing.append(scheduled)
+            else:
+                self._tx_pending = scheduled
             self._tx_pending_cv.notify()
         if self._tracer is not None:
             self._tracer.tx_schedule(
@@ -343,12 +376,28 @@ class AsrPipeline:
     def _job_is_newer(candidate: _TxJob, current: _TxJob) -> bool:
         return candidate.gen > current.gen
 
+    def _take_newer_job(self, current: _TxJob) -> _TxJob | None:
+        """Saca el pendiente si es más nuevo que `current`. Con el lock cogido.
+
+        Con un cierre en cola no: el pendiente ya es de la frase siguiente, y
+        adelantarlo dejaría en pantalla la traducción de la frase anterior.
+        """
+        newer = self._tx_pending
+        if newer is None or self._tx_closing or not self._job_is_newer(newer, current):
+            return None
+        self._tx_pending = None
+        return newer
+
     def flush_translations(self, timeout: float = 2.0) -> None:
         """Espera a que el worker vacíe el pendiente (tests / apagado ordenado)."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._tx_pending_lock:
-                idle = self._tx_pending is None and not self._tx_busy
+                idle = (
+                    self._tx_pending is None
+                    and not self._tx_closing
+                    and not self._tx_busy
+                )
             if idle:
                 return
             time.sleep(0.01)
@@ -357,17 +406,28 @@ class AsrPipeline:
     def _tx_loop(self) -> None:
         while not self._tx_stop.is_set():
             with self._tx_pending_cv:
-                while self._tx_pending is None and not self._tx_stop.is_set():
+                while (
+                    self._tx_pending is None
+                    and not self._tx_closing
+                    and not self._tx_stop.is_set()
+                ):
                     self._tx_pending_cv.wait(timeout=0.2)
                 if self._tx_stop.is_set():
                     return
-                job = self._tx_pending
-                self._tx_pending = None
+                # Los cierres van primero: son de frases anteriores al pendiente.
+                if self._tx_closing:
+                    job = self._tx_closing.popleft()
+                else:
+                    job = self._tx_pending
+                    self._tx_pending = None
                 self._tx_busy = True
 
             assert job is not None
             try:
-                self._process_tx_job(job)
+                if job.closes_phrase:
+                    self._process_closing_job(job)
+                else:
+                    self._process_tx_job(job)
             finally:
                 with self._tx_pending_lock:
                     self._tx_busy = False
@@ -386,15 +446,58 @@ class AsrPipeline:
         else:
             self._last_tx_committed = text
 
+    def _process_closing_job(self, job: _TxJob) -> None:
+        """Traduce la frase entera, oración a oración, y cierra su línea."""
+        enabled, target_lang, translator, decode = self.translation_snapshot()
+        t0 = time.monotonic()
+        parts = [
+            translate_confirmed(
+                sentence,
+                source_lang=job.language,
+                target_lang=target_lang,
+                translation_enabled=enabled,
+                translator=translator,
+                decode=decode,
+            )
+            for sentence in split_sentences(job.text)
+        ]
+        self._notify_translator_device(translator)
+        translated = "" if None in parts else " ".join(p for p in parts if p)
+        with self._tx_pending_lock:
+            self._last_tx_committed = ""
+            self._tx_checkpoints = []
+        now = time.monotonic()
+        self.out_queue.put(
+            CaptionUpdate(
+                text=job.text,
+                is_final=True,
+                language=job.language,
+                ts_mono=now,
+                translated_text=translated,
+                seq=job.seq,
+                reset_display=True,
+            )
+        )
+        if self._tracer is not None:
+            self._tracer.tx_done(
+                seq=job.seq,
+                gen=job.gen,
+                decode_ms=(now - t0) * 1000.0,
+                chars_in=len(job.text),
+                chars_out=len(translated),
+                is_partial=False,
+                reused_checkpoint=False,
+                ts_mono=now,
+            )
+
     def _process_tx_job(self, job: _TxJob) -> None:
         while not self._tx_stop.is_set():
             sticky_mode = self._sticky_mode()
             sticky = sticky_mode != "off"
             with self._tx_pending_lock:
-                newer = self._tx_pending
-                if newer is not None and self._job_is_newer(newer, job):
+                newer = self._take_newer_job(job)
+                if newer is not None:
                     job = newer
-                    self._tx_pending = None
                     continue
                 if sticky:
                     plan = plan_sticky_translation(list(self._tx_checkpoints), job.text)
@@ -421,10 +524,7 @@ class AsrPipeline:
                     self._advance_tx_state(
                         sticky=True, text=job.text, full_es=plan.emit_es
                     )
-                    newer = self._tx_pending
-                    if newer is not None and self._job_is_newer(newer, job):
-                        continue_with = newer
-                        self._tx_pending = None
+                    continue_with = self._take_newer_job(job)
                 if payload is not None:
                     self.out_queue.put(payload)
                     if self._tracer is not None:
@@ -449,10 +549,9 @@ class AsrPipeline:
                     self._advance_tx_state(
                         sticky=sticky, text=job.text, full_es=plan.es_prefix
                     )
-                    newer = self._tx_pending
-                    if newer is not None and self._job_is_newer(newer, job):
+                    newer = self._take_newer_job(job)
+                    if newer is not None:
                         job = newer
-                        self._tx_pending = None
                         continue
                 return
 
@@ -512,10 +611,7 @@ class AsrPipeline:
                     self._advance_tx_state(
                         sticky=sticky, text=job.text, full_es=None
                     )
-                newer = self._tx_pending
-                if newer is not None and self._job_is_newer(newer, job):
-                    continue_with = newer
-                    self._tx_pending = None
+                continue_with = self._take_newer_job(job)
 
             if payload is not None:
                 self.out_queue.put(payload)
@@ -545,14 +641,28 @@ class AsrPipeline:
                 continue
             return
 
-    def _maybe_schedule(self, text: str, *, language: str, seq: int, is_partial: bool) -> None:
+    def _maybe_schedule(
+        self,
+        text: str,
+        *,
+        language: str,
+        seq: int,
+        is_partial: bool,
+        closes_phrase: bool = False,
+    ) -> None:
         translation_enabled, target_lang, _, _ = self.translation_snapshot()
         src = language.strip().lower()
         tgt = (target_lang or "es").strip().lower() or "es"
         if not translation_enabled or src == tgt or not text.strip():
             return
         self._schedule_translation(
-            _TxJob(seq=seq, text=text, language=language, is_partial=is_partial)
+            _TxJob(
+                seq=seq,
+                text=text,
+                language=language,
+                is_partial=is_partial,
+                closes_phrase=closes_phrase,
+            )
         )
 
     def _emit_committed(self, committed: str, *, language: str, now: float) -> None:
@@ -698,7 +808,9 @@ class AsrPipeline:
                 )
 
             if not hypothesis:
+                self._handle_empty_hypothesis(audio, language=language)
                 continue
+            self._empty_since = None
 
             result = self._streamer.push(hypothesis)
             now = time.monotonic()
@@ -708,31 +820,99 @@ class AsrPipeline:
                 display = (result.committed + " " + result.partial).strip()
                 self._emit_partial(display, language=language, now=now)
 
-            if self._capture.buffer.duration_seconds() > trim_sec and result.committed:
-                # Conserva cola del buffer para no crecer sin límite en sesiones largas.
-                keep = self._capture.buffer.read_all()
-                keep_samples = int(
-                    self._capture.buffer.sample_rate * min(8.0, trim_sec / 2)
+            self._maybe_close_phrase(
+                audio, hypothesis, language=language, trim_sec=trim_sec
+            )
+
+    def _handle_empty_hypothesis(self, audio: np.ndarray, *, language: str) -> None:
+        """Descarta el silencio, pero no el audio de una frase a medias.
+
+        Whisper puede devolver vacío una vez en mitad del habla (música encima): con
+        una frase abierta se conserva el audio, y solo si el vacío dura `STALL_SEC`
+        se cierra con lo último reconocido.
+        """
+        assert self._capture is not None
+        now = time.monotonic()
+        if self._empty_since is None:
+            self._empty_since = now
+        open_phrase = self._stall_hypothesis or self._last_committed
+        if open_phrase:
+            if now - self._empty_since < STALL_SEC:
+                return
+            self._close_phrase(open_phrase, language=language)
+        # Guarda el último segundo por si arranca una palabra.
+        self._capture.buffer.discard(audio.size - self._capture.buffer.sample_rate)
+
+    def _maybe_close_phrase(
+        self, audio: np.ndarray, hypothesis: str, *, language: str, trim_sec: float
+    ) -> None:
+        """Da por definitivo lo ya dicho y suelta su audio, sin retranscribirlo."""
+        assert self._capture is not None and self._engine is not None
+        now = time.monotonic()
+        if hypothesis != self._stall_hypothesis:
+            self._stall_hypothesis = hypothesis
+            self._stall_since = now
+
+        sample_rate = self._capture.buffer.sample_rate
+        audio_sec = float(audio.size) / sample_rate
+        stalled = now - self._stall_since >= STALL_SEC
+        full = audio_sec > trim_sec
+        has_sentence = (
+            audio_sec >= MIN_PHRASE_SEC and len(split_sentences(hypothesis)) > 1
+        )
+        if not (stalled or full or has_sentence):
+            return
+
+        try:
+            words = self._engine.transcribe_words(audio)
+        except Exception:
+            logger.exception("No se pudo cerrar la frase; se reintenta en el siguiente ciclo")
+            return
+        if not words:
+            return
+        cut = len(words) if stalled else find_cut(words, audio_sec, force=full)
+        if cut <= 0:
+            return
+
+        self._capture.buffer.discard(
+            int(cut_time(words, cut, audio_sec) * sample_rate)
+        )
+        self._close_phrase(join_words(words[:cut]), language=language)
+        if self._tracer is not None:
+            self._tracer.buffer_trim(
+                keep_sec=self._capture.buffer.duration_seconds()
+            )
+
+        # El resto ya estaba en pantalla: reemitirlo en el mismo ciclo evita que
+        # desaparezca hasta la siguiente inferencia.
+        rest = join_words(words[cut:])
+        if rest:
+            result = self._streamer.push(rest)
+            if result.newly_committed:
+                self._emit_committed(
+                    result.committed, language=language, now=time.monotonic()
                 )
-                if keep.size > keep_samples:
-                    keep_sec = keep_samples / sample_rate
-                    self._capture.buffer.clear()
-                    self._capture.buffer.write(keep[-keep_samples:])
-                    self._streamer.reset()
-                    self._last_committed = ""
-                    self._last_ui_committed = ""
-                    with self._tx_pending_lock:
-                        self._last_tx_committed = ""
-                        self._tx_checkpoints = []
-                        self._tx_pending = None
-                    self.out_queue.put(
-                        CaptionUpdate(
-                            text="",
-                            is_final=True,
-                            language=language,
-                            ts_mono=time.monotonic(),
-                            reset_display=True,
-                        )
-                    )
-                    if self._tracer is not None:
-                        self._tracer.buffer_trim(keep_sec=keep_sec)
+
+    def _close_phrase(self, text: str, *, language: str) -> None:
+        self._streamer.reset()
+        self._stall_hypothesis = ""
+        self._last_committed = ""
+        self._last_ui_committed = ""
+        self._caption_seq += 1
+        self.out_queue.put(
+            CaptionUpdate(
+                text=text,
+                is_final=True,
+                language=language,
+                ts_mono=time.monotonic(),
+                seq=self._caption_seq,
+                reset_display=True,
+            )
+        )
+        self._maybe_schedule(
+            text,
+            language=language,
+            seq=self._caption_seq,
+            is_partial=False,
+            closes_phrase=True,
+        )

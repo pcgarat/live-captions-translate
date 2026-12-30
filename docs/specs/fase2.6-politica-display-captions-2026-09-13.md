@@ -1,4 +1,4 @@
-Última modificación: 2026-09-13
+Última modificación: 2026-12-30
 
 # Spec: Fase 2.6 — Política de display de captions
 
@@ -8,7 +8,7 @@
 
 ## Objective
 
-Dos knobs de display independientes. Default = comportamiento actual. Éxito: OFF de parciales no pinta hipótesis; OFF de rewrite no sustituye ni acorta texto confirmado ya mostrado; el overlay es un scroll anclado al final (siempre se ve lo último). Un commit divergente sin prefijo común con la frase actual **no borra** scrollback: abre frase nueva.
+Dos knobs de display independientes. Default = comportamiento actual. Éxito: OFF de parciales no pinta hipótesis; OFF de rewrite no sustituye ni acorta texto confirmado ya mostrado; el overlay es un scroll anclado al final (siempre se ve lo último). Las frases las delimita el pipeline con `reset_display`; una corrección nunca borra frases ya cerradas.
 
 ## Tech Stack
 
@@ -39,16 +39,17 @@ No altera commits ni `second_line_mode` (con TX, `live_asr` solo tendrá confirm
 
 | Valor | Efecto |
 | --- | --- |
-| `true` | Crece por extensión; permite corregir la frase actual si comparte prefijo de palabras (sin acortar); divergencia sin prefijo → nueva frase (append al scrollback, no wipe). Pipeline emite acortes/rewrites. |
+| `true` | Crece por extensión; permite corregir la frase actual, aunque cambie desde la primera palabra (sin acortar hasta el cierre). Las frases ya cerradas no se tocan. Pipeline emite acortes/rewrites. |
 | `false` | Pipeline **no encola** commits que no extiendan el último texto ya enviado al overlay (ni su TX). Overlay solo acepta extensión (o set si está vacío). |
 
 El estado interno del streamer (`_last_committed`) sigue actualizándose aunque no se emita al UI, para no bloquear el ASR.
 
 ### Reset de frase
 
-Tras buffer trim + `streamer.reset()`:
+Al cerrar una frase (oración completa, silencio o buffer lleno) + `streamer.reset()`:
 
-- Emitir `reset_display` como **corte de frase**, no como wipe.
+- Emitir `reset_display` como **corte de frase**, no como wipe, con el texto definitivo.
+- El audio ya transcrito se descarta: la frase nueva no repite nada de la anterior.
 - El overlay **conserva** lo pintado y **añade** la frase nueva.
 - Viewport fijo con scroll interno anclado abajo: lo viejo sube, siempre se lee lo último.
 - El buffer de display se recorta por caracteres (cola) para no crecer sin límite.

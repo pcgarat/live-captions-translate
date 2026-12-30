@@ -28,6 +28,13 @@ class AudioRingBuffer:
         with self._lock:
             return self._buf.copy()
 
+    def discard(self, samples: int) -> None:
+        """Descarta los `samples` más antiguos; lo escrito después se conserva."""
+        if samples <= 0:
+            return
+        with self._lock:
+            self._buf = self._buf[samples:].copy()
+
     def clear(self) -> None:
         with self._lock:
             self._buf = np.zeros(0, dtype=np.float32)

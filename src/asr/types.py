@@ -16,5 +16,7 @@ class CaptionUpdate:
     translation_append: bool = False
     # Aviso operativo para el overlay (p. ej. fallback CPU); no altera captions.
     notice: str | None = None
-    # Tras buffer trim / nueva frase: limpia buffers de display en el overlay.
+    # Cierra la frase en pantalla y lo siguiente empieza otra. Con `text` (o con
+    # `translated_text`) fija antes su versión definitiva, aunque sea más corta. Cada
+    # línea se cierra con su propio update: la traducción llega después que el original.
     reset_display: bool = False

@@ -14,8 +14,10 @@ la instalación; en tiempo de ejecución solo se carga lo ya convertido.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import shutil
 import zipfile
 from dataclasses import dataclass
@@ -195,6 +197,43 @@ def convert_model(model: OpusMtModel, *, quantization: str = "int8") -> Path:
     return target
 
 
+_UNK = "<unk>"
+# Al vocabulario de los `tc-big` hacia español le faltan Í, Ó, Ú y Ñ mayúsculas: el
+# modelo emite `<unk>` + «ndico» donde quiere decir «Índico». La inicial se deduce de
+# lo que sigue, que en español basta para distinguirlas.
+_MISSING_CAPITALS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Ú", re.compile(r"l[tc]|ni|ti|rs|ter")),
+    ("Í", re.compile(r"n|c|d|b|g|t")),
+    ("Ó", re.compile(r"p|r|s|l|x|v|m")),
+    ("Ñ", re.compile(r"[aeiou]")),
+)
+
+
+def fill_unknowns(tokens: list[str], source_unknowns: list[str]) -> list[str]:
+    """Sustituye cada `<unk>` por la mayúscula acentuada o el símbolo que falta.
+
+    `replace_unknowns` de CT2 no sirve: copia la palabra de origen más atendida y
+    en pantalla sale «Océano ▁Indianndico».
+    """
+    pending = list(source_unknowns)
+    out: list[str] = []
+    for i, token in enumerate(tokens):
+        if token != _UNK:
+            out.append(token)
+            continue
+        rest = "".join(tokens[i + 1 :]).split("▁", 1)[0]
+        at_word_start = i == 0 or tokens[i - 1].endswith("▁")
+        capital = next(
+            (char for char, follows in _MISSING_CAPITALS if follows.match(rest)), None
+        )
+        if at_word_start and capital:
+            out.append(capital)
+        elif pending:
+            # Símbolos que el modelo intentaba copiar tal cual (p. ej. «€»).
+            out.append(pending.pop(0))
+    return out
+
+
 class MarianCt2Translator:
     """Opus-MT en CT2, con un modelo por idioma de origen y carga diferida.
 
@@ -217,6 +256,7 @@ class MarianCt2Translator:
         self.cpu_fallback = False
         self._cpu_fallback_notice_pending = False
         self._loaded: dict[str, tuple[Any, Any, Any]] = {}
+        self._vocabularies: dict[str, frozenset[str]] = {}
 
     @property
     def is_loaded(self) -> bool:
@@ -265,6 +305,11 @@ class MarianCt2Translator:
 
         source = spm.SentencePieceProcessor(model_file=str(path / "source.spm"))
         target = spm.SentencePieceProcessor(model_file=str(path / "target.spm"))
+        vocabulary = path / "shared_vocabulary.json"
+        if vocabulary.exists():
+            self._vocabularies[model.name] = frozenset(
+                json.loads(vocabulary.read_text(encoding="utf-8"))
+            )
         entry = (translator, source, target)
         self._loaded[model.name] = entry
         return entry
@@ -306,7 +351,6 @@ class MarianCt2Translator:
             "beam_size": int(params.get("beam_size", 2)),
             "length_penalty": float(params.get("length_penalty", 0.4)),
             "max_decoding_length": int(params.get("max_decoding_length", 96)),
-            "replace_unknowns": True,
         }
         ngram = int(params.get("no_repeat_ngram_size", 3))
         if ngram > 0:
@@ -316,4 +360,10 @@ class MarianCt2Translator:
         hypotheses = results[0].hypotheses if results else []
         if not hypotheses:
             return text
-        return target.decode(hypotheses[0]).strip()
+        vocabulary = self._vocabularies.get(model.name)
+        unknowns = [
+            token.lstrip("▁")
+            for token in tokens
+            if vocabulary is not None and token not in vocabulary
+        ]
+        return target.decode(fill_unknowns(hypotheses[0], unknowns)).strip()

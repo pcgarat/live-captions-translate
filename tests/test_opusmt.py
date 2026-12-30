@@ -17,6 +17,7 @@ from src.asr.opusmt import (
     ZLE_ES,
     MarianCt2Translator,
     convert_model,
+    fill_unknowns,
     is_model_ready,
     model_dir,
     required_models,
@@ -280,12 +281,32 @@ def test_decode_params_and_subtitle_defaults() -> None:
     assert backend.kwargs["no_repeat_ngram_size"] == 3
     # Techo duro: una alucinación no debe consumir cientos de milisegundos.
     assert backend.kwargs["max_decoding_length"] == 96
-    assert backend.kwargs["replace_unknowns"] is True
+    # CT2 copiaría la palabra de origen: «Océano ▁Indianndico».
+    assert "replace_unknowns" not in backend.kwargs
 
     # Sin decode explícito manda el ajuste medido para subtítulos.
     t.translate("hi", "en", "es")
     assert backend.kwargs["beam_size"] == 2
     assert abs(float(backend.kwargs["length_penalty"]) - 0.4) < 1e-9
+
+
+@pytest.mark.parametrize(
+    ("tokens", "word"),
+    [
+        (["▁", "<unk>", "n", "dico"], "Índico"),
+        (["▁", "<unk>", "lt", "imas"], "Últimas"),
+        (["▁", "<unk>", "nico"], "Único"),
+        (["▁", "<unk>", "rgano"], "Órgano"),
+        (["▁", "<unk>", "ra", "▁de"], "Óra▁de"),
+    ],
+)
+def test_missing_capitals_are_restored(tokens: list[str], word: str) -> None:
+    assert "".join(fill_unknowns(tokens, [])).lstrip("▁") == word
+
+
+def test_unknown_symbols_are_copied_from_source() -> None:
+    assert fill_unknowns(["▁", "<unk>", "5"], ["€"]) == ["▁", "€", "5"]
+    assert fill_unknowns(["▁hola", "<unk>"], []) == ["▁hola"]
 
 
 def test_ngram_zero_is_omitted() -> None:
