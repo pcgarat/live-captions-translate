@@ -18,6 +18,7 @@ from src.asr.translate import TRANSLATOR_MODEL_LABELS
 from src.config import (
     COMPUTE_TYPE_LABELS,
     FONT_WEIGHT_LABELS,
+    LATENCY_SLIDER_MODES,
     SECOND_LINE_LABELS,
     TEXT_ALIGN_LABELS,
     TRANSLATION_PRESET_LABELS,
@@ -136,6 +137,11 @@ APP_OPTIONS: tuple[Option, ...] = (
 
 LATENCY_OPTIONS: tuple[Option, ...] = (
     Option("agreement_n", "Confianza (lecturas)", lambda v: str(int(v))),
+    Option(
+        "translation_agreement_n",
+        "Confianza de la traducción (lecturas)",
+        lambda v: str(int(v)),
+    ),
     Option("max_latency_sec", "Techo de latencia", _seconds),
     Option("min_chunk_seconds", "Trozo mínimo de audio", _seconds),
     Option("beam_size", "Beam size de Whisper", lambda v: str(int(v))),
@@ -161,7 +167,8 @@ def domain_preset_ids(domain: str, cfg: dict[str, Any]) -> list[str]:
         return sorted(str(key) for key in presets) if isinstance(presets, dict) else []
     if domain == DOMAIN_LATENCY:
         presets = cfg.get("latency_profiles") or {}
-        return sorted(str(key) for key in presets) if isinstance(presets, dict) else []
+        own = sorted(set(presets) - set(LATENCY_SLIDER_MODES))
+        return [*LATENCY_SLIDER_MODES, *own]
     presets = cfg.get("translation_profiles") or {}
     return sorted(str(key) for key in presets) if isinstance(presets, dict) else []
 

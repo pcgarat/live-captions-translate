@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from src.asr.phrases import Word
@@ -7,6 +9,14 @@ from src.asr.phrases import Word
 _SAMPLE_RATE = 16000
 # Sin VAD, por debajo de este nivel no suena nada (−60 dBFS).
 _SILENCE_RMS = 1e-3
+
+
+def download_whisper(model_size: str) -> None:
+    """Deja el modelo en la caché local; si ya está completo, vuelve enseguida."""
+    from faster_whisper import download_model
+
+    if not os.path.isdir(model_size):
+        download_model(model_size)
 
 
 class WhisperEngine:
@@ -41,7 +51,10 @@ class WhisperEngine:
                 device=self.device,
                 compute_type=self.compute_type,
             )
+            self._warm_up()
         except Exception as exc:
+            # Suelta la VRAM ya: quien llama puede querer cargar otro modelo.
+            self._model = None
             if self.device == "cuda":
                 raise RuntimeError(
                     "No se pudo inicializar CUDA para faster-whisper. "
@@ -49,6 +62,21 @@ class WhisperEngine:
                     f"Detalle: {exc}"
                 ) from exc
             raise
+
+    def _warm_up(self) -> None:
+        """Una inferencia corta: los pesos pueden caber y la memoria de trabajo no.
+
+        Whisper rellena siempre hasta 30 s, así que un segundo reserva en el encoder
+        lo mismo que cualquier audio.
+        """
+        segments, _info = self._model.transcribe(
+            np.zeros(_SAMPLE_RATE, dtype=np.float32),
+            language=self.language,
+            beam_size=self.beam_size,
+            temperature=0.0,
+            without_timestamps=True,
+        )
+        list(segments)  # Es un generador: sin recorrerlo no se infiere nada.
 
     def speech_only(self, audio: np.ndarray) -> np.ndarray:
         """El audio sin silencios; vacío si no habla nadie."""

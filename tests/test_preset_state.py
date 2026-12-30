@@ -24,13 +24,14 @@ from src.preset_state import (
 
 def test_domain_preset_ids_list_factory_and_user_presets() -> None:
     cfg = validate_config({})
-    assert {"stable", "low"} <= set(domain_preset_ids(DOMAIN_LATENCY, cfg))
+    # De más estable a más fluido, como el deslizador; luego los propios.
+    assert domain_preset_ids(DOMAIN_LATENCY, cfg) == ["stable", "balanced", "low"]
     assert {"fast", "balanced", "quality", "custom"} <= set(
         domain_preset_ids(DOMAIN_DECODE, cfg)
     )
 
     created = save_latency_preset_as(cfg, "mio")
-    assert "mio" in domain_preset_ids(DOMAIN_LATENCY, created)
+    assert domain_preset_ids(DOMAIN_LATENCY, created)[-1] == "mio"
 
 
 def test_factory_and_deletable_flags() -> None:
@@ -74,8 +75,8 @@ def test_describe_formats_only_fixed_options() -> None:
     ]
     latency = dict(describe(DOMAIN_LATENCY, cfg, "low"))
     assert latency["Confianza (lecturas)"] == "1"
-    assert latency["Techo de latencia"] == "1.5 s"
-    assert latency["Beam size de Whisper"] == "1"
+    assert latency["Techo de latencia"] == "0.5 s"
+    assert latency["Beam size de Whisper"] == "5"
 
     video = dict(describe(DOMAIN_APP, cfg, "video-en-es"))
     assert video["Idioma"] == "Inglés (en)"

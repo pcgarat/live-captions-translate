@@ -17,14 +17,20 @@ from src.presets import (
     video_preset_id,
 )
 
-# `beam_size` viaja en el perfil para que un preset de latencia sea autocontenido:
-# antes se derivaba del nombre del modo (`stable` → 5, `low` → 1) y un preset de
-# usuario no podía elegirlo. Es lo único que no viene de `DEFAULTS`: allí un
-# perfil es un mapa plano de knobs y el beam es una decisión del catálogo.
-LATENCY_FACTORY_BEAMS: dict[str, int] = {"stable": 5, "low": 1}
+# Modelos Whisper que se ofrecen en Ajustes y en el overlay, de menor a mayor.
+WHISPER_MODELS = ("small", "medium", "large-v3-turbo", "large-v3")
+
+# `beam_size` viaja en el perfil para que un preset de latencia sea autocontenido.
+# Es 5 en todos: los modos se diferencian en cuánto esperan, no en la precisión.
+LATENCY_FACTORY_BEAMS: dict[str, int] = {"stable": 5, "balanced": 5, "low": 5}
+# Posiciones del deslizador del overlay, de izquierda a derecha.
+LATENCY_SLIDER_MODES = ("stable", "balanced", "low")
+# Más allá, la frase ya se ha cerrado sola: equivale a no tener techo.
+MAX_LATENCY_CEILING_SEC = 10.0
 LATENCY_PRESET_LABELS: dict[str, str] = {
     "stable": "Estable — más preciso",
-    "low": "Baja latencia — más rápido",
+    "balanced": "Equilibrado",
+    "low": "Fluido — más rápido",
 }
 
 # Decoding NLLB (fábrica). `custom` no es fábrica: perfil editable persistente.
@@ -139,16 +145,25 @@ def _builtin_defaults() -> dict[str, Any]:
         "latency_mode": "stable",
         "latency_profiles": {
             "stable": {
-                "agreement_n": 1,
-                "max_latency_sec": 0.4,
-                "min_chunk_seconds": 0.8,
+                "agreement_n": 3,
+                "translation_agreement_n": 2,
+                "max_latency_sec": 10.0,
+                "min_chunk_seconds": 0.5,
+                "beam_size": 5,
+            },
+            "balanced": {
+                "agreement_n": 2,
+                "translation_agreement_n": 2,
+                "max_latency_sec": 1.5,
+                "min_chunk_seconds": 0.5,
                 "beam_size": 5,
             },
             "low": {
                 "agreement_n": 1,
-                "max_latency_sec": 1.5,
-                "min_chunk_seconds": 0.35,
-                "beam_size": 1,
+                "translation_agreement_n": 1,
+                "max_latency_sec": 0.5,
+                "min_chunk_seconds": 0.5,
+                "beam_size": 5,
             },
         },
         "installed_languages": list(AVAILABLE_LANGUAGES.keys()),
@@ -277,7 +292,21 @@ def _clamp_profile(
     src = factory if not isinstance(raw, dict) else {**factory, **raw}
     return {
         "agreement_n": int(_clamp(int(src["agreement_n"]), 1, 5)),
-        "max_latency_sec": float(_clamp(float(src["max_latency_sec"]), 0.2, 3.0)),
+        # Los perfiles guardados antes de existir este campo no esperaban.
+        "translation_agreement_n": int(
+            _clamp(
+                int(
+                    raw.get("translation_agreement_n", 1)
+                    if isinstance(raw, dict)
+                    else factory["translation_agreement_n"]
+                ),
+                1,
+                5,
+            )
+        ),
+        "max_latency_sec": float(
+            _clamp(float(src["max_latency_sec"]), 0.2, MAX_LATENCY_CEILING_SEC)
+        ),
         "min_chunk_seconds": float(_clamp(float(src["min_chunk_seconds"]), 0.2, 5.0)),
         "beam_size": int(_clamp(int(src["beam_size"]), 1, 8)),
     }
@@ -292,7 +321,12 @@ def _latency_factory_presets() -> dict[str, dict[str, float | int]]:
     """
     raw = DEFAULTS.get("latency_profiles")
     raw = raw if isinstance(raw, dict) else {}
-    fallback = {"agreement_n": 1, "max_latency_sec": 0.4, "min_chunk_seconds": 0.8}
+    fallback = {
+        "agreement_n": 1,
+        "translation_agreement_n": 1,
+        "max_latency_sec": 0.4,
+        "min_chunk_seconds": 0.8,
+    }
     out: dict[str, dict[str, float | int]] = {}
     for preset_id, beam in LATENCY_FACTORY_BEAMS.items():
         saved = raw.get(preset_id)
@@ -315,6 +349,28 @@ _LATENCY_LEGACY_KNOBS = ("agreement_n", "max_latency_sec", "min_chunk_seconds")
 def _legacy_latency_knobs(data: dict[str, Any]) -> dict[str, Any]:
     """Knobs de fase 1 que vivían sueltos en la raíz de la config."""
     return {key: data[key] for key in _LATENCY_LEGACY_KNOBS if key in data}
+
+
+def _rescue_own_balanced_profile(data: dict[str, Any]) -> dict[str, Any]:
+    """`balanced` pasó a ser de fábrica: uno propio con ese nombre se renombra.
+
+    Se reconoce porque le falta `translation_agreement_n`, que el de fábrica lleva
+    desde que existe.
+    """
+    profiles = data.get("latency_profiles")
+    own = profiles.get("balanced") if isinstance(profiles, dict) else None
+    if not isinstance(own, dict) or "translation_agreement_n" in own:
+        return data
+    base = new = "balanced-usuario"
+    suffix = 2
+    while new in profiles:
+        new = f"{base}-{suffix}"
+        suffix += 1
+    renamed = {key: value for key, value in profiles.items() if key != "balanced"}
+    out = {**data, "latency_profiles": {**renamed, new: own}}
+    if _normalize_latency_preset_id(data.get("latency_mode")) == "balanced":
+        out["latency_mode"] = new
+    return out
 
 
 def _migrate_latency_profiles(
@@ -349,7 +405,11 @@ def _migrate_latency_profiles(
     legacy = _legacy_latency_knobs(data)
     if legacy:
         profiles[LATENCY_LEGACY_PRESET_ID] = _clamp_profile(
-            {**LATENCY_FACTORY_PRESETS[mode], **legacy},
+            {
+                **LATENCY_FACTORY_PRESETS[mode],
+                "translation_agreement_n": 1,
+                **legacy,
+            },
             LATENCY_FACTORY_PRESETS[mode],
         )
     return profiles
@@ -1078,7 +1138,7 @@ def delete_app_preset(
 def validate_config(
     data: dict[str, Any], *, _skip_app_presets: bool = False
 ) -> dict[str, Any]:
-    raw = dict(data)
+    raw = _rescue_own_balanced_profile(dict(data))
     cfg = deepcopy(DEFAULTS)
     cfg.update(raw)
 

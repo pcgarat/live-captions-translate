@@ -23,6 +23,7 @@ from src.config import (
     FONT_WEIGHT_LABELS,
     FONT_WEIGHT_MODES,
     LATENCY_FACTORY_PRESETS,
+    MAX_LATENCY_CEILING_SEC,
     SECOND_LINE_LABELS,
     SECOND_LINE_MODES,
     TEXT_ALIGN_LABELS,
@@ -30,6 +31,7 @@ from src.config import (
     TRANSLATION_PRESET_LABELS,
     TRANSLATION_STICKY_LABELS,
     TRANSLATION_STICKY_MODES,
+    WHISPER_MODELS,
     add_translation_user_preset,
     delete_latency_user_preset,
     delete_translation_user_preset,
@@ -91,18 +93,22 @@ HINT_COMPUTE_TYPE = (
     "(útil si Whisper + traductor aprietan). Solo afecta al reconocimiento, no a la traducción."
 )
 HINT_LATENCY_MODE = (
-    "Estable prioriza texto limpio. Baja latencia responde antes y admite más parpadeo. "
-    "El icono a la derecha restablece confianza y techo del modo elegido."
+    "Estable espera a estar seguro y casi no corrige. Fluido enseña el texto cuanto antes "
+    "y lo corrige sobre la marcha. Es el mismo ajuste que el deslizador del overlay."
 )
 HINT_CONFIDENCE = (
     "Cuántas lecturas seguidas deben coincidir antes de fijar el texto. "
     "Más alto = más estable; más bajo = más rápido."
 )
+HINT_TX_CONFIDENCE = (
+    "Lo mismo para la línea traducida: cuántas traducciones seguidas deben coincidir "
+    "antes de enseñarla. Al crecer la frase se retraduce entera, así que con 1 se "
+    "corrige a menudo aunque el original ya no cambie."
+)
 HINT_MAX_LATENCY = (
     "Si el texto provisional no se fija a tiempo, se fuerza. "
     "Más bajo = menos espera, más riesgo de adelantar de más. "
-    "El trozo de audio lo marca el modo (Estable ≈ 0,8 s · Baja ≈ 0,35 s) y se aplica "
-    "al guardar sin reiniciar Whisper."
+    "Se aplica al guardar sin reiniciar Whisper."
 )
 HINT_SHOW_PARTIALS = (
     "Muestra la hipótesis en vivo mientras aún puede cambiar. "
@@ -1546,7 +1552,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._refresh_language_combo(str(config.get("language", "en")))
 
         self.model = QtWidgets.QComboBox()
-        for name in ["small", "medium", "large-v3-turbo", "large-v3"]:
+        for name in WHISPER_MODELS:
             self.model.addItem(name)
         current_model = str(config.get("model", "medium"))
         idx = self.model.findText(current_model)
@@ -1642,8 +1648,23 @@ class SettingsDialog(QtWidgets.QDialog):
         latency.add_row("Confianza", conf_wrap, HINT_CONFIDENCE)
         self.confidence.valueChanged.connect(self._on_confidence_changed)
 
+        self.tx_confidence = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.tx_confidence.setRange(1, 5)
+        self.tx_confidence_value = QtWidgets.QLabel("2")
+        self.tx_confidence_value.setObjectName("ValueChip")
+        self.tx_confidence_value.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        latency.add_row(
+            "Confianza traducción",
+            _slider_value_row(self.tx_confidence, self.tx_confidence_value),
+            HINT_TX_CONFIDENCE,
+        )
+        self.tx_confidence.valueChanged.connect(self._on_tx_confidence_changed)
+
         self.max_latency = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.max_latency.setRange(2, 30)  # 0.2–3.0 s en décimas
+        # En décimas de segundo.
+        self.max_latency.setRange(2, round(MAX_LATENCY_CEILING_SEC * 10))
         self.max_latency_value = QtWidgets.QLabel("3.0")
         self.max_latency_value.setObjectName("ValueChip")
         self.max_latency_value.setAlignment(
@@ -2090,6 +2111,9 @@ class SettingsDialog(QtWidgets.QDialog):
         try:
             self.confidence.setValue(int(profile.get("agreement_n", 2)))
             self.confidence_value.setText(str(int(profile.get("agreement_n", 2))))
+            tx_confidence = int(profile.get("translation_agreement_n", 1))
+            self.tx_confidence.setValue(tx_confidence)
+            self.tx_confidence_value.setText(str(tx_confidence))
             tenths = int(round(float(profile.get("max_latency_sec", 0.8)) * 10))
             self.max_latency.setValue(tenths)
             self.max_latency_value.setText(f"{tenths / 10:.1f}")
@@ -2102,6 +2126,7 @@ class SettingsDialog(QtWidgets.QDialog):
             return
         draft = dict(self._latency_draft or {})
         draft["agreement_n"] = int(self.confidence.value())
+        draft["translation_agreement_n"] = int(self.tx_confidence.value())
         draft["max_latency_sec"] = self.max_latency.value() / 10.0
         draft.setdefault(
             "min_chunk_seconds",
@@ -2154,6 +2179,11 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _on_confidence_changed(self, value: int) -> None:
         self.confidence_value.setText(str(value))
+        self._sync_latency_draft()
+        self._sync_latency_actions()
+
+    def _on_tx_confidence_changed(self, value: int) -> None:
+        self.tx_confidence_value.setText(str(value))
         self._sync_latency_draft()
         self._sync_latency_actions()
 

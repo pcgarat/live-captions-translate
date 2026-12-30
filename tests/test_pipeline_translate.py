@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 
 from src.asr.pipeline import (
     AsrPipeline,
@@ -200,6 +201,7 @@ def test_apply_latency_settings_updates_streamer_and_pump() -> None:
         "low": dict(cfg["latency_profiles"]["low"]),
         "mi-perfil": {
             "agreement_n": 3,
+            "translation_agreement_n": 4,
             "max_latency_sec": 2.0,
             "min_chunk_seconds": 0.4,
             "beam_size": 3,
@@ -209,6 +211,8 @@ def test_apply_latency_settings_updates_streamer_and_pump() -> None:
     pipeline.apply_latency_settings(cfg)
 
     assert pipeline._streamer.agreement_n == 3
+    assert pipeline._tx_streamer.agreement_n == 4
+    assert pipeline._tx_streamer.max_latency_sec == 2.0
     assert abs(pipeline._streamer.max_latency_sec - 2.0) < 1e-9
     assert abs(pipeline._pump.min_chunk_seconds - 0.4) < 1e-9
     assert pipeline._engine.beam_size == 3
@@ -475,6 +479,7 @@ def test_sticky_committed_does_not_retranslate_prefix() -> None:
             "language": "en",
             "translation_target": "es",
             "translation_sticky_mode": "committed",
+            "latency_mode": "low",
             "device": "cpu",
         }
     )
@@ -511,6 +516,7 @@ def test_sticky_partials_translates_display() -> None:
             "language": "en",
             "translation_target": "es",
             "translation_sticky_mode": "partials",
+            "latency_mode": "low",
             "captions_show_partials": True,
             "device": "cpu",
         }
@@ -579,3 +585,131 @@ def _drain(q: queue.Queue) -> list:
         except queue.Empty:
             break
     return items
+
+
+class ScriptedTranslator:
+    """Devuelve la traducción preparada para cada texto."""
+
+    def __init__(self, table: dict[str, str]) -> None:
+        self.table = table
+
+    def translate(self, text, source_lang, target_lang="es", decode=None) -> str:
+        return self.table[text]
+
+
+def _shown_translations(mode: str, steps: list[tuple[str, str]]) -> list[str]:
+    q: queue.Queue = queue.Queue()
+    cfg = validate_config(
+        {
+            "translation_enabled": True,
+            "translation_sticky_mode": "committed",
+            "latency_mode": mode,
+        }
+    )
+    pipeline = AsrPipeline(cfg, q, translator=ScriptedTranslator(dict(steps)))
+    for text, _ in steps[:-1]:
+        pipeline._emit_committed(text, language="en", now=1.0)
+        pipeline.flush_translations()
+    pipeline._close_phrase(steps[-1][0], language="en")
+    pipeline.flush_translations()
+    pipeline.stop()
+    return [i.translated_text for i in _drain(q) if i.translated_text is not None]
+
+
+def test_open_translation_waits_for_agreement_unless_fluid() -> None:
+    steps = [
+        ("I was a", "Yo era un"),
+        ("I was a government", "Fui un gobierno"),
+        ("I was a government major", "Fui estudiante de ciencias"),
+        ("I was a government major in", "Fui estudiante de política en"),
+        ("I was a government major in college.", "Fui estudiante en la universidad."),
+    ]
+    assert _shown_translations("low", steps) == [es for _, es in steps]
+    # Solo lo que dos traducciones seguidas comparten; el cierre trae el resto.
+    assert _shown_translations("stable", steps) == [
+        "Fui",
+        "Fui estudiante de",
+        "Fui estudiante en la universidad.",
+    ]
+
+
+def _sticky_pipeline(mode: str, translator) -> tuple[AsrPipeline, queue.Queue]:
+    q: queue.Queue = queue.Queue()
+    cfg = validate_config(
+        {
+            "translation_enabled": True,
+            "translation_sticky_mode": "committed",
+            "latency_mode": mode,
+            "device": "cpu",
+        }
+    )
+    return AsrPipeline(cfg, q, translator=translator), q
+
+
+def _commit(pipeline: AsrPipeline, *texts: str) -> None:
+    for text in texts:
+        pipeline._emit_committed(text, language="en", now=1.0)
+        pipeline.flush_translations()
+
+
+def _es(q: queue.Queue) -> list[str]:
+    return [i.translated_text for i in _drain(q) if i.translated_text]
+
+
+def test_toggling_translation_forgets_the_agreed_text(monkeypatch) -> None:
+    """Como lo hace el overlay: cambia el dict que comparte con el pipeline."""
+    monkeypatch.setattr(
+        "src.asr.pipeline.create_translator", lambda _cfg: RecordingTranslator()
+    )
+    pipeline, q = _sticky_pipeline("stable", RecordingTranslator())
+    _commit(pipeline, "Old one", "Old one two", "Old one two three")
+    pipeline.config["translation_enabled"] = False
+    pipeline.apply_translation_settings(pipeline.config)
+    # Apagada, el cierre no llega al traductor.
+    pipeline._close_phrase("Old one two three.", language="en")
+    pipeline.config["translation_enabled"] = True
+    pipeline.apply_translation_settings(pipeline.config)
+    _es(q)
+    _commit(pipeline, "New words", "New words here")
+    pipeline.stop()
+    assert _es(q) == ["ES:New words"]
+
+
+def test_raising_agreement_mid_phrase_keeps_the_last_translation() -> None:
+    table = {
+        "a": "Yo era un",
+        "a b": "Yo era un",
+        "a b c": "Fui estudiante de políticas",
+        "a b c d": "Fui estudiante de políticas en",
+    }
+    pipeline, q = _sticky_pipeline("stable", ScriptedTranslator(table))
+    for text, mode in zip(table, ("stable", "stable", "low", "stable"), strict=True):
+        pipeline.apply_latency_settings({**pipeline.config, "latency_mode": mode})
+        _commit(pipeline, text)
+    pipeline.stop()
+    assert _es(q)[-1] == "Fui estudiante de políticas"
+
+
+def test_held_translation_is_released_at_the_ceiling() -> None:
+    pipeline, q = _sticky_pipeline("balanced", RecordingTranslator())
+    pipeline._tx_streamer.max_latency_sec = 0.1
+    _commit(pipeline, "Hello there")
+    deadline = time.monotonic() + 2.0
+    shown: list[str] = []
+    while not shown and time.monotonic() < deadline:
+        time.sleep(0.02)
+        shown = _es(q)
+    pipeline.stop()
+    assert shown == ["ES:Hello there"]
+
+
+def test_closing_keeps_the_visible_translation_of_the_next_phrase() -> None:
+    pipeline, q = _sticky_pipeline("stable", RecordingTranslator())
+    text = "Hello there. We are here"
+    _commit(pipeline, text, f"{text} now", f"{text} now and")
+    assert _es(q)[-1] == "ES:Hello there. We are here now"
+    pipeline._close_phrase("Hello there.", language="en", has_rest=True)
+    _commit(pipeline, "We are here now")
+    pipeline.stop()
+    # Sin esperar a una segunda traducción: esa parte ya se veía.
+    assert _es(q) == ["ES:Hello there.", "ES:We are here"]

@@ -485,3 +485,40 @@ def test_save_and_load_roundtrip_preserves_translation_decode(tmp_path: Path) ->
         loaded["translation_profiles"]["quality"]
         == TRANSLATION_FACTORY_PRESETS["quality"]
     )
+
+
+def test_own_latency_profile_without_translation_agreement_keeps_old_behaviour() -> None:
+    cfg = validate_config(
+        {"latency_mode": "mio", "latency_profiles": {"mio": {"agreement_n": 2}}}
+    )
+    assert effective_latency_profile(cfg)["translation_agreement_n"] == 1
+
+
+def test_slider_modes_go_from_stable_to_fluid() -> None:
+    from src.config import LATENCY_SLIDER_MODES
+
+    profiles = [LATENCY_FACTORY_PRESETS[mode] for mode in LATENCY_SLIDER_MODES]
+    for key in ("agreement_n", "translation_agreement_n", "max_latency_sec"):
+        values = [profile[key] for profile in profiles]
+        assert values == sorted(values, reverse=True)
+        assert values[0] > values[-1]
+
+
+def test_own_profile_named_balanced_is_renamed_not_lost() -> None:
+    own = {"agreement_n": 4, "max_latency_sec": 2.2}
+    cfg = validate_config(
+        {"latency_mode": "balanced", "latency_profiles": {"balanced": own}}
+    )
+    assert cfg["latency_mode"] == "balanced-usuario"
+    assert effective_latency_profile(cfg)["agreement_n"] == 4
+    assert cfg["latency_profiles"]["balanced"] == LATENCY_FACTORY_PRESETS["balanced"]
+    # Una vez renombrado, validar otra vez no cambia nada.
+    assert validate_config(cfg) == cfg
+
+    factory = validate_config({"latency_mode": "balanced"})
+    assert validate_config(factory)["latency_mode"] == "balanced"
+
+
+def test_phase_one_config_does_not_hold_translations() -> None:
+    cfg = validate_config({"agreement_n": 1, "max_latency_sec": 0.4})
+    assert effective_latency_profile(cfg)["translation_agreement_n"] == 1
