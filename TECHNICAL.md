@@ -63,8 +63,8 @@ Invariantes que el sistema no viola:
 | I6 | El buffer de audio está acotado | Trim periódico con reseteo coordinado de streamer y estado de traducción |
 | I7 | Sin `torch` ni `transformers` en el árbol de dependencias | Inferencia y conversión de modelos solo sobre CTranslate2 + numpy |
 
-**Idiomas de origen:** inglés, español, francés, alemán, italiano, portugués, ruso, checo
-y polaco. **Destino de traducción:** español.
+**Idiomas de origen:** inglés, español, francés, alemán, italiano, portugués, ruso, japonés,
+hindi, checo y polaco. **Destino de traducción:** español.
 
 ---
 
@@ -461,8 +461,11 @@ en FLORES pero arrastran artefactos de corpus de diálogo
 En fragmentos cortos —el régimen dominante de un subtítulo— NLLB-200 alucina de forma
 sistemática: `sì` → «¿Qué?», `yeah` → «- ¿Qué?», `espera` → «¿Qué quieres decir?».
 Opus-MT sale limpio, ocupa ~0,3 GB de VRAM frente a ~2 GB y decodifica en 8 ms frente a 49
-(medido en RTX 4060). NLLB-200 sigue seleccionable para idiomas sin modelo Marian, con la
-limitación de licencia de la §16.
+(medido en RTX 4060). NLLB-200 sigue seleccionable, con la limitación de licencia de la §16.
+
+Japonés e hindi no tienen `tc-big` hacia español: aunque el motor elegido sea Opus-MT,
+`create_translator()` usa NLLB-600M para ellos. `make prefetch-models` no lo descarga; se
+baja en el primer uso.
 
 ### 8.3 Precarga
 
@@ -728,7 +731,7 @@ la terminal.
 
 ### Presets de vídeo
 
-Nueve presets, uno por idioma de origen, todos con salida en español salvo el propio
+Once presets, uno por idioma de origen, todos con salida en español salvo el propio
 español. Fijan `large-v3-turbo` en `int8_float16`, sticky `committed`, sin parciales y una
 sola línea en pantalla.
 
@@ -738,11 +741,12 @@ sola línea en pantalla.
 | `video-fr-es` | francés | | `video-ru-es` | ruso |
 | `video-de-es` | alemán | | `video-cs-es` | checo |
 | `video-it-es` | italiano | | `video-pl-es` | polaco |
+| `video-ja-es` | japonés (NLLB-600M) | | `video-hi-es` | hindi (NLLB-600M) |
 | `video-es` | español (solo transcribe) | | | |
 
 `video-es` detecta que origen y destino coinciden y **no carga el traductor**. Los pares
 en/de/fr/it/pt están medidos en RTX 4060; ru/cs/pl usan el mismo motor y catálogo sin
-medición propia en ese hardware.
+medición propia en ese hardware, y ja/hi traducen con NLLB-600M (§8.2).
 
 ---
 

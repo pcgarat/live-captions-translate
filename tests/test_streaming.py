@@ -85,3 +85,11 @@ def test_no_force_commit_before_max_latency() -> None:
     r = s.push("Beta two")
     assert r.newly_committed == ""
     assert r.partial
+
+
+def test_devanagari_words_are_not_split_at_combining_marks() -> None:
+    s = LocalAgreementStreamer(agreement_n=2, max_latency_sec=99)
+    s.push("मैं हिन्द")
+    assert s.push("मैं हिन्दी बोलता").committed == "मैं"
+    r = s.push("मैं हिन्दी बोलता हूँ।")
+    assert r.newly_committed == "हिन्दी बोलता"
