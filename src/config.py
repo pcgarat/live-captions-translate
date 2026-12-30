@@ -14,6 +14,7 @@ from src.presets import (
     APP_FACTORY_PRESET_OVERRIDES,
     APP_PRESET_DEFAULT,
     is_factory_preset,
+    video_preset_id,
 )
 
 # `beam_size` viaja en el perfil para que un preset de latencia sea autocontenido:
@@ -97,7 +98,26 @@ TRANSLATION_STICKY_LABELS: dict[str, str] = {
 }
 
 # Meta de presets generales: no se anidan dentro de cada snapshot.
-APP_PRESET_META_KEYS = frozenset({"app_preset", "app_presets"})
+APP_PRESET_META_KEYS = frozenset(
+    {"app_preset", "app_presets", "app_preset_keys", "language_presets"}
+)
+
+# Lo que un preset cambia al cargarse por detección de idioma. Fuera quedan monitor,
+# geometría, apariencia y presentación: el usuario no ha pedido tocarlos. Tampoco
+# `device`: es del equipo, y un preset de fábrica pediría CUDA donde no la hay.
+LANGUAGE_PRESET_KEYS = (
+    "language",
+    "model",
+    "compute_type",
+    "translation_enabled",
+    "translation_target",
+    "translator_model",
+    "translation_decode_preset",
+    "translation_sticky_mode",
+    "latency_mode",
+)
+# Se eligen para un dispositivo concreto: no valen si el preset es para otro.
+_DEVICE_BOUND_KEYS = frozenset({"model", "compute_type"})
 
 CONFIG_NAME = "config.json"
 CONFIG_EXAMPLE_NAME = "config.example.json"
@@ -170,7 +190,14 @@ def _builtin_defaults() -> dict[str, Any]:
     }
     # `app_presets` se puebla por siembra desde el catálogo, no aquí: así los
     # snapshots no se anidan dentro de DEFAULTS (que es la base de cada snapshot).
-    return {**deepcopy(snap), "app_preset": APP_PRESET_DEFAULT, "app_presets": {}}
+    return {
+        **deepcopy(snap),
+        "app_preset": APP_PRESET_DEFAULT,
+        "app_presets": {},
+        # Claves que se cargaron de `app_preset`; None = todas las que trae.
+        "app_preset_keys": None,
+        "language_presets": {},
+    }
 
 
 def resolve_app_root() -> Path | None:
@@ -902,8 +929,74 @@ def apply_app_preset(cfg: dict[str, Any], preset_id: str | None) -> dict[str, An
         **deepcopy(presets[key]),
         "app_presets": presets,
         "app_preset": key,
+        "app_preset_keys": None,
     }
     return validate_config(merged)
+
+
+def _preset_language(cfg: dict[str, Any], preset_id: Any) -> str | None:
+    blob = (cfg.get("app_presets") or {}).get(preset_id)
+    return blob.get("language") if isinstance(blob, dict) else None
+
+
+def _normalize_language_presets(
+    raw: Any, cfg: dict[str, Any], renamed: dict[str, str]
+) -> dict[str, str]:
+    """Último preset usado con cada idioma, incluido el activo."""
+    out: dict[str, str] = {}
+    for language, preset_id in (raw if isinstance(raw, dict) else {}).items():
+        key = renamed.get(str(preset_id).strip().lower(), preset_id)
+        # Borrado, o guardado después con otro idioma: ya no sirve.
+        if _preset_language(cfg, key) == language:
+            out[language] = key
+    if _preset_language(cfg, cfg["app_preset"]) == cfg["language"]:
+        out[cfg["language"]] = cfg["app_preset"]
+    return out
+
+
+def apply_language_preset(cfg: dict[str, Any], language: str) -> dict[str, Any]:
+    """Carga el preset de `language`, solo en lo que depende del idioma."""
+    out = validate_config(deepcopy(cfg))
+    active = out["app_preset"]
+    if out["language"] == language and (
+        active is None or _preset_language(out, active) == language
+    ):
+        return out
+    preset_id = out["language_presets"].get(language) or video_preset_id(language)
+    preset = out["app_presets"].get(preset_id)
+    if preset is None:
+        raise ValueError(f"No hay preset para el idioma «{language}»")
+    other_device = preset.get("device", out["device"]) != out["device"]
+    keys = [
+        key
+        for key in LANGUAGE_PRESET_KEYS
+        if key in preset and not (other_device and key in _DEVICE_BOUND_KEYS)
+    ]
+    return _load_preset_keys(out, preset_id, keys)
+
+
+def reload_app_preset(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Vuelve a los valores del preset activo, solo en lo que se cargó de él."""
+    out = validate_config(deepcopy(cfg))
+    if out["app_preset_keys"] is None:
+        return apply_app_preset(out, out["app_preset"])
+    return _load_preset_keys(out, out["app_preset"], out["app_preset_keys"])
+
+
+def _load_preset_keys(
+    cfg: dict[str, Any], preset_id: str, keys: list[str]
+) -> dict[str, Any]:
+    preset = cfg["app_presets"][preset_id]
+    out = {**cfg, **{key: deepcopy(preset[key]) for key in keys if key in preset}}
+    # Latencia y decoding son ids: si su perfil solo está en el preset, viene con él.
+    for id_key, profiles_key in (
+        ("latency_mode", "latency_profiles"),
+        ("translation_decode_preset", "translation_profiles"),
+    ):
+        saved = (preset.get(profiles_key) or {}).get(out[id_key])
+        if saved is not None and out[id_key] not in out[profiles_key]:
+            out[profiles_key] = {**out[profiles_key], out[id_key]: deepcopy(saved)}
+    return validate_config({**out, "app_preset": preset_id, "app_preset_keys": keys})
 
 
 def save_app_preset(
@@ -928,7 +1021,9 @@ def save_app_preset(
     out["app_presets"] = presets
     # El estado vivo absorbe lo guardado: si no, el preset recién guardado nace
     # ya «modificado» respecto a una config que se quedó en los valores viejos.
-    return validate_config({**out, **deepcopy(presets[preset_id])})
+    return validate_config(
+        {**out, **deepcopy(presets[preset_id]), "app_preset_keys": None}
+    )
 
 
 def save_app_preset_as(
@@ -951,7 +1046,7 @@ def save_app_preset_as(
     out["app_presets"] = presets
     out["app_preset"] = slug
     # Igual que al sobrescribir: el estado vivo pasa a ser el del preset nuevo.
-    return validate_config({**out, **deepcopy(presets[slug])})
+    return validate_config({**out, **deepcopy(presets[slug]), "app_preset_keys": None})
 
 
 def delete_app_preset(
@@ -1072,6 +1167,8 @@ def validate_config(
     if _skip_app_presets:
         cfg["app_preset"] = None
         cfg["app_presets"] = {}
+        cfg["app_preset_keys"] = None
+        cfg["language_presets"] = {}
         return cfg
 
     presets_raw = (
@@ -1090,6 +1187,15 @@ def validate_config(
     )
     preset_id_raw = renamed.get(str(preset_id_raw).strip().lower(), preset_id_raw)
     cfg["app_preset"] = _normalize_app_preset_id(preset_id_raw, cfg["app_presets"])
+    loaded = cfg.get("app_preset_keys")
+    cfg["app_preset_keys"] = (
+        [key for key in LANGUAGE_PRESET_KEYS if key in loaded]
+        if cfg["app_preset"] and isinstance(loaded, list)
+        else None
+    )
+    cfg["language_presets"] = _normalize_language_presets(
+        cfg.get("language_presets"), cfg, renamed
+    )
 
     return cfg
 

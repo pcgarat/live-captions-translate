@@ -12,13 +12,16 @@ os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+from src.asr.languages import AVAILABLE_LANGUAGES
 from src.asr.pipeline import AsrPipeline
 from src.asr.types import CaptionUpdate
 from src.audio.devices import list_audio_sources
 from src.config import (
     apply_app_preset,
+    apply_language_preset,
     delete_app_preset,
     load_config,
+    reload_app_preset,
     resolve_app_root,
     resolve_config_path,
     save_app_preset,
@@ -31,6 +34,7 @@ from src.debug.trace import (
     debug_trace_enabled,
     resolve_trace_path,
 )
+from src.presets import app_preset_label
 from src.ui.overlay import SubtitleOverlay
 from src.ui.settings import SettingsDialog
 
@@ -66,6 +70,9 @@ class AppController:
         self.pipeline: AsrPipeline | None = None
         self.overlay: SubtitleOverlay | None = None
         self._shutting_down = False
+        self._settings_open = False
+        # Resultado que llegó con Ajustes abierto: (idioma o None, id de detección).
+        self._deferred_detection: tuple[str | None, int] | None = None
         self._tracer: SessionTracer | None = None
         if debug_trace_enabled():
             self._tracer = SessionTracer(
@@ -112,11 +119,14 @@ class AppController:
             on_restart_pipeline=self._restart_pipeline_safe,
             on_translation_changed=self._hot_swap_translator,
             on_apply_app_preset=self.apply_app_preset_from_overlay,
+            on_detect_language=self.detect_language,
+            on_language_detected=self._on_language_detected,
+            on_cancel_detection=self._cancel_language_detection,
         )
         self.overlay.show()
 
         try:
-            self._start_pipeline()
+            self._start_pipeline(detect_language=True)
         except Exception as exc:
             QtWidgets.QMessageBox.critical(
                 self.overlay,
@@ -147,16 +157,75 @@ class AppController:
             )
         save_config(self.config, self.config_path)
 
-    def _start_pipeline(self) -> None:
+    def _start_pipeline(self, *, detect_language: bool = False) -> None:
         if self.pipeline is not None:
             self.pipeline.stop()
+        self._cancel_language_detection()
         self._drain_caption_queue()
         if self.overlay is not None:
             self.overlay.reset_caption_stream()
         self.pipeline = AsrPipeline(
             self.config, self.queue, tracer=self._tracer
         )
+        if detect_language:
+            # Antes de arrancar: así no llega a transcribir con el idioma guardado.
+            self.pipeline.request_language_detection()
         self.pipeline.start()
+        if detect_language and self.overlay is not None:
+            self.overlay.set_detecting_language(True)
+
+    def detect_language(self) -> None:
+        """Botón del overlay: vuelve a detectar el idioma de lo que suena."""
+        assert self.overlay is not None
+        if self.pipeline is None or not self.pipeline.running:
+            self._restart_pipeline_safe(detect_language=True)
+            return
+        self.pipeline.request_language_detection()
+        self.overlay.set_detecting_language(True)
+
+    def _cancel_language_detection(self) -> None:
+        self._deferred_detection = None
+        if self.pipeline is not None:
+            self.pipeline.end_language_detection()
+        if self.overlay is not None:
+            self.overlay.set_detecting_language(False)
+
+    def _on_language_detected(self, language: str | None, detection_id: int) -> None:
+        assert self.overlay is not None
+        if self.pipeline is None or not self.pipeline.awaits_detection(detection_id):
+            return
+        if self._settings_open:
+            self._deferred_detection = (language, detection_id)
+            return
+        message = self._apply_detected_language(language)
+        # Puede ser otro: el preset quizá ha reiniciado el pipeline.
+        self.pipeline.end_language_detection()
+        self.overlay.set_detecting_language(False, message)
+
+    def _apply_detected_language(self, language: str | None) -> str:
+        """Carga el preset del idioma detectado. Devuelve el aviso para el overlay."""
+        if language is None:
+            current = str(self.config.get("language", "en"))
+            name = AVAILABLE_LANGUAGES.get(current, current)
+            return f"Idioma no reconocido; se mantiene {name.lower()}."
+        try:
+            new_cfg = apply_language_preset(
+                self._merge_live_geometry(self.config, None), language
+            )
+        except ValueError as exc:
+            return str(exc)
+        message = f"Idioma detectado: {AVAILABLE_LANGUAGES[language].lower()}"
+        if (new_cfg["language"], new_cfg["app_preset"]) == (
+            self.config.get("language"),
+            self.config.get("app_preset"),
+        ):
+            return message
+        self._apply_config_runtime(
+            new_cfg, trace_reason="language_detected", keep_engine=True
+        )
+        if new_cfg["app_preset"]:
+            message += f" · preset «{app_preset_label(new_cfg['app_preset'])}»"
+        return message
 
     def _drain_caption_queue(self) -> None:
         while True:
@@ -165,10 +234,10 @@ class AppController:
             except queue.Empty:
                 break
 
-    def _restart_pipeline_safe(self) -> None:
+    def _restart_pipeline_safe(self, *, detect_language: bool = False) -> None:
         assert self.overlay is not None
         try:
-            self._start_pipeline()
+            self._start_pipeline(detect_language=detect_language)
         except Exception as exc:
             QtWidgets.QMessageBox.critical(
                 self.overlay, "Error al reiniciar ASR", str(exc)
@@ -217,10 +286,32 @@ class AppController:
         *,
         trace_reason: str,
         restore_overlay_geometry: bool = False,
+        keep_engine: bool = False,
     ) -> str:
+        """`keep_engine`: con el ASR retenido, un cambio de idioma no lo reinicia."""
         assert self.overlay is not None
+        language_swap = (
+            keep_engine
+            and self.pipeline is not None
+            and self.pipeline.running
+            and all(
+                new_cfg.get(k) == self.config.get(k)
+                for k in _ASR_RESTART_KEYS
+                if k != "language"
+            )
+        )
         applied, asr_restart, latency_only, translation_only = (
             self._classify_config_apply(new_cfg)
+        )
+        if language_swap:
+            applied = "language_hot_swap"
+        # Cambiar el monitor o el modelo reinicia el ASR, pero no resuelve qué idioma
+        # suena: la detección pendiente sigue en el pipeline nuevo.
+        still_detecting = (
+            not keep_engine
+            and self.pipeline is not None
+            and self.pipeline.detecting_language
+            and new_cfg.get("language") == self.config.get("language")
         )
         self.config = validate_config(new_cfg)
         self.overlay.apply_config(self.config)
@@ -229,8 +320,11 @@ class AppController:
         self._save_config(
             self.config, trace_reason=trace_reason, trace_applied=applied
         )
-        if asr_restart:
-            self._restart_pipeline_safe()
+        if language_swap:
+            assert self.pipeline is not None
+            self.pipeline.apply_language(self.config)
+        elif asr_restart:
+            self._restart_pipeline_safe(detect_language=still_detecting)
         else:
             if self.pipeline is not None:
                 # Evitar config huérfana tras self.config = validate_config(...).
@@ -252,14 +346,27 @@ class AppController:
         return validate_config(out)
 
     def _apply_app_preset(
-        self, preset_id: str | None, *, dialog_parent: QtWidgets.QWidget | None = None
+        self,
+        preset_id: str | None,
+        *,
+        dialog_parent: QtWidgets.QWidget | None = None,
+        reload: bool = False,
     ) -> str | None:
-        """Aplica preset al instante. Devuelve aviso (p. ej. monitor ausente) o None."""
+        """Aplica preset al instante. Devuelve aviso (p. ej. monitor ausente) o None.
+
+        `reload`: deshace cambios sobre el activo, solo en lo que se cargó de él.
+        """
         assert self.overlay is not None
+        # Elegir a mano manda sobre una detección en curso.
+        self._cancel_language_detection()
         parent = dialog_parent if dialog_parent is not None else self.overlay
         previous_monitor = str(self.config.get("audio_monitor") or "")
         try:
-            new_cfg = apply_app_preset(self.config, preset_id)
+            new_cfg = (
+                reload_app_preset(self.config)
+                if reload
+                else apply_app_preset(self.config, preset_id)
+            )
         except ValueError as exc:
             QtWidgets.QMessageBox.warning(parent, "Preset", str(exc))
             return None
@@ -293,6 +400,12 @@ class AppController:
         warning = self._apply_app_preset(preset_id, dialog_parent=settings_dlg)
         settings_dlg.reload_from_config(self.config)
         return warning
+
+    def reload_app_preset_from_settings(self, settings_dlg: SettingsDialog) -> None:
+        self._apply_app_preset(
+            self.config.get("app_preset"), dialog_parent=settings_dlg, reload=True
+        )
+        settings_dlg.reload_from_config(self.config)
 
     def apply_app_preset_from_overlay(self, preset_id: str | None) -> str | None:
         return self._apply_app_preset(preset_id)
@@ -352,7 +465,23 @@ class AppController:
             dlg.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
         overlay_geo = self.overlay.frameGeometry()
         dlg.apply_saved_geometry(fallback_center=overlay_geo.center())
-        accepted = dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        language_before = self.config.get("language")
+        self._settings_open = True
+        try:
+            accepted = dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        finally:
+            self._settings_open = False
+        try:
+            self._apply_settings_result(dlg, accepted=accepted)
+        finally:
+            if self.config.get("language") != language_before:
+                self._cancel_language_detection()
+            elif self._deferred_detection is not None:
+                deferred = self._deferred_detection
+                self._deferred_detection = None
+                self._on_language_detected(*deferred)
+
+    def _apply_settings_result(self, dlg: SettingsDialog, *, accepted: bool) -> None:
         # Tamaño/posición de Settings se guardan aunque se cancele.
         self.config.update(dlg.geometry_snapshot())
         self.config = validate_config(self.config)

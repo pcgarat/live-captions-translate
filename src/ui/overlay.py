@@ -56,6 +56,9 @@ class SubtitleOverlay(QtWidgets.QWidget):
         on_restart_pipeline: Callable[[], None] | None = None,
         on_translation_changed: Callable[[], None] | None = None,
         on_apply_app_preset: Callable[[str | None], str | None] | None = None,
+        on_detect_language: Callable[[], None] | None = None,
+        on_language_detected: Callable[[str | None, int], None] | None = None,
+        on_cancel_detection: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.text_queue = text_queue
@@ -66,6 +69,10 @@ class SubtitleOverlay(QtWidgets.QWidget):
         self.on_restart_pipeline = on_restart_pipeline
         self.on_translation_changed = on_translation_changed
         self.on_apply_app_preset = on_apply_app_preset
+        self.on_detect_language = on_detect_language
+        self.on_language_detected = on_language_detected
+        self.on_cancel_detection = on_cancel_detection
+        self._detecting_language = False
         self._loading_preset_selector = False
         self._final_text = ""
         self._partial_text = ""
@@ -243,6 +250,15 @@ class SubtitleOverlay(QtWidgets.QWidget):
         self.lang_label.setToolTip("Clic para cambiar idioma ASR")
         top.addWidget(self.lang_label)
 
+        self.detect_btn = QtWidgets.QPushButton("🌐")
+        self.detect_btn.setObjectName("detectLanguage")
+        self.detect_btn.setFixedWidth(28)
+        self.detect_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.detect_btn.setToolTip("Detectar el idioma y cargar su preset")
+        self.detect_btn.setAccessibleName("Detectar idioma")
+        self.detect_btn.clicked.connect(self._handle_detect_language)
+        top.addWidget(self.detect_btn)
+
         self.translate_btn = QtWidgets.QPushButton("ES")
         self.translate_btn.setObjectName("translateToggle")
         self.translate_btn.setCheckable(True)
@@ -264,6 +280,8 @@ class SubtitleOverlay(QtWidgets.QWidget):
         )
         self._refresh_preset_selector()
         self.preset_selector.currentIndexChanged.connect(self._on_preset_selected)
+        # Reelegir el activo no cambia el índice, pero también es elegir a mano.
+        self.preset_selector.activated.connect(self._cancel_detection)
         top.addWidget(self.preset_selector)
         top.addStretch(1)
 
@@ -1057,6 +1075,16 @@ class SubtitleOverlay(QtWidgets.QWidget):
             QPushButton:hover {{
                 color: #ffd27a;
             }}
+            QPushButton#detectLanguage {{
+                font-size: 14px;
+                border-radius: 4px;
+            }}
+            QPushButton#detectLanguage:hover {{
+                background: rgba(255, 255, 255, 0.12);
+            }}
+            QPushButton#detectLanguage:disabled {{
+                color: {partial_rgba};
+            }}
             """
         )
 
@@ -1227,6 +1255,7 @@ class SubtitleOverlay(QtWidgets.QWidget):
 
     def _set_language(self, language: str) -> None:
         lang = language.strip().lower() or "en"
+        self._cancel_detection()
         if lang == str(self.config.get("language", "en")).lower():
             return
         self.config["language"] = lang
@@ -1370,6 +1399,27 @@ class SubtitleOverlay(QtWidgets.QWidget):
         self.notice_label.setVisible(True)
         self._notice_timer.start(max(1000, duration_ms))
 
+    def set_detecting_language(self, active: bool, message: str = "") -> None:
+        """Estado de la detección. El aviso dura lo que ella: no hay subtítulos."""
+        was_active = self._detecting_language
+        self._detecting_language = active
+        self.detect_btn.setEnabled(not active)
+        if active:
+            self._show_notice("Detectando idioma…")
+            self._notice_timer.stop()
+        elif message:
+            self._show_notice(message, duration_ms=4000)
+        elif was_active:
+            self._clear_notice()
+
+    def _cancel_detection(self, _index: int = 0) -> None:
+        if self._detecting_language and self.on_cancel_detection is not None:
+            self.on_cancel_detection()
+
+    def _handle_detect_language(self) -> None:
+        if self.on_detect_language is not None:
+            self.on_detect_language()
+
     def _clear_notice(self) -> None:
         self.notice_label.setText("")
         self.notice_label.setVisible(False)
@@ -1401,6 +1451,10 @@ class SubtitleOverlay(QtWidgets.QWidget):
                 continue
             if item.notice:
                 self._show_notice(item.notice)
+            if item.detection_id is not None:
+                if self.on_language_detected is not None:
+                    self.on_language_detected(item.detected_language, item.detection_id)
+                continue
             caption_payload = bool(item.text) or item.translated_text is not None
             if not caption_payload:
                 continue
@@ -1503,6 +1557,7 @@ class SubtitleOverlay(QtWidgets.QWidget):
                     self.settings_btn,
                     self.close_btn,
                     self.translate_btn,
+                    self.detect_btn,
                     self.preset_selector,
                 ):
                     return False

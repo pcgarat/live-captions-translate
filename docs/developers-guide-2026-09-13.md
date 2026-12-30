@@ -1,4 +1,4 @@
-Última modificación: 2026-10-23
+Última modificación: 2026-12-30
 
 # Developers guide — whisperLiveCaptionsLinux
 
@@ -37,7 +37,7 @@ App de escritorio Linux, **100 % local**, que captura el audio del sistema (moni
 | Sí                                                 | No (hasta spec nuevo)                               |
 | -------------------------------------------------- | --------------------------------------------------- |
 | Arquitectura **B**: una sola app Python in-process | Servidor/cliente WhisperLive                        |
-| Idioma ASR elegido por el usuario                  | Auto-detect de idioma                               |
+| Idioma ASR elegido o detectado al arrancar / con botón | Auto-detect continuo de idioma                      |
 | PCM 16 kHz mono **en memoria**                     | WAV temporales por chunk                            |
 | [LocalAgreement]() propio (`streaming.py`)         | Dependencia de ufal/whisper_streaming como servidor |
 | Traducción NLLB aparte                             | `task=translate` de Whisper                         |

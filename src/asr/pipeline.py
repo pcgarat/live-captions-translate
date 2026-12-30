@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import logging
 import queue
 import threading
@@ -11,6 +12,14 @@ from typing import Any
 import numpy as np
 
 from src.asr.engine import WhisperEngine
+from src.asr.language_detect import (
+    MAX_SPEECH_SEC,
+    MAX_WAIT_SEC,
+    MIN_SPEECH_SEC,
+    RETRY_SPEECH_SEC,
+    judge_language,
+)
+from src.asr.languages import AVAILABLE_LANGUAGES
 from src.asr.phrases import (
     MIN_PHRASE_SEC,
     STALL_SEC,
@@ -33,6 +42,11 @@ from src.debug.live_metrics import PERF
 from src.debug.trace import SessionTracer
 
 logger = logging.getLogger(__name__)
+
+# Cada cuánto se mira si ya hay voz suficiente para detectar el idioma.
+_DETECT_POLL_SEC = 0.3
+# Únicos en todo el proceso: un resultado de un pipeline anterior nunca coincide.
+_detection_ids = itertools.count(1)
 
 
 @dataclass(frozen=True)
@@ -162,6 +176,37 @@ class AsrPipeline:
         self._tx_job_gen = 0
         self._last_tx_committed = ""
         self._tx_checkpoints: list[TxCheckpoint] = []
+        # Mientras está activo, el hilo ASR retiene el audio en vez de transcribirlo.
+        self._detecting = threading.Event()
+        self._detect_id = 0  # Última petición (hilo de la UI).
+        self._detect_active_id = 0  # La que atiende el hilo ASR.
+        self._detect_reported = False
+        self._detect_tried_sec = 0.0
+        self._detect_voice_since: float | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def detecting_language(self) -> bool:
+        return self._detecting.is_set()
+
+    def awaits_detection(self, detection_id: int | None) -> bool:
+        """False si esa detección se canceló o la sustituyó otra."""
+        return self._detecting.is_set() and detection_id == self._detect_id
+
+    def request_language_detection(self) -> None:
+        """Detecta el idioma con la voz que llegue desde ahora.
+
+        El resultado sale por `out_queue`; hasta `end_language_detection` no se
+        transcribe, para no hacerlo con el idioma equivocado.
+        """
+        self._detect_id = next(_detection_ids)
+        self._detecting.set()
+
+    def end_language_detection(self) -> None:
+        self._detecting.clear()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -273,6 +318,14 @@ class AsrPipeline:
             self._pump.min_chunk_seconds = float(profile["min_chunk_seconds"])
         if self._engine is not None:
             self._engine.beam_size = int(profile["beam_size"])
+
+    def apply_language(self, config: dict[str, Any]) -> None:
+        """Cambia de idioma sin recargar Whisper. Solo con el ASR retenido."""
+        self.config = config
+        if self._engine is not None:
+            self._engine.language = str(config.get("language", "en"))
+        self.apply_latency_settings(config)
+        self.apply_translation_settings(config)
 
     def apply_translation_settings(self, config: dict[str, Any]) -> None:
         """Hot-swap de flags/decode; recrea Translator solo si cambia motor/enable."""
@@ -763,6 +816,10 @@ class AsrPipeline:
             pump = self._pump
             if pump is None:
                 break
+            if self._detecting.is_set():
+                self._detect_language_step()
+                time.sleep(_DETECT_POLL_SEC)
+                continue
             audio = pump.poll()
             if audio is None:
                 time.sleep(0.05)
@@ -823,6 +880,87 @@ class AsrPipeline:
             self._maybe_close_phrase(
                 audio, hypothesis, language=language, trim_sec=trim_sec
             )
+
+    def _detect_language_step(self) -> None:
+        assert self._capture is not None and self._engine is not None
+        buffer = self._capture.buffer
+        if self._detect_active_id != self._detect_id:
+            self._detect_active_id = self._detect_id
+            self._detect_reported = False
+            self._detect_tried_sec = 0.0
+            self._detect_voice_since = None
+            open_phrase = self._stall_hypothesis or self._last_committed
+            if open_phrase:
+                self._close_phrase(
+                    open_phrase, language=str(self.config.get("language", "en"))
+                )
+            # Lo anterior puede ser de otro vídeo, en otro idioma.
+            buffer.clear()
+            return
+        if self._detect_reported:
+            return
+
+        try:
+            audio = buffer.read_all()
+            speech = self._engine.speech_only(audio)
+            if not speech.size:
+                # Guarda el último segundo por si arranca una palabra.
+                buffer.discard(audio.size - buffer.sample_rate)
+                self._detect_tried_sec = 0.0
+                self._detect_voice_since = None
+                return
+            speech_sec = float(speech.size) / buffer.sample_rate
+            if speech_sec < MIN_SPEECH_SEC:
+                # Una palabra suelta no basta para cambiar de idioma, por mucho que
+                # se espere: saldrá sola del buffer.
+                self._detect_tried_sec = 0.0
+                self._detect_voice_since = None
+                return
+            now = time.monotonic()
+            if self._detect_voice_since is None:
+                self._detect_voice_since = now
+            timed_out = now - self._detect_voice_since >= MAX_WAIT_SEC
+            # Una pausa larga puede sacar del buffer voz ya probada.
+            self._detect_tried_sec = min(self._detect_tried_sec, speech_sec)
+            if (
+                self._detect_tried_sec
+                and not timed_out
+                and speech_sec < self._detect_tried_sec + RETRY_SPEECH_SEC
+            ):
+                return
+            self._detect_tried_sec = speech_sec
+            verdict = judge_language(
+                self._engine.language_probs(speech),
+                AVAILABLE_LANGUAGES,
+                last_try=timed_out or speech_sec >= MAX_SPEECH_SEC,
+            )
+        except Exception:
+            logger.exception("Falló la detección de idioma; se mantiene el actual")
+            self._report_detected_language(None)
+            return
+        if self._tracer is not None:
+            self._tracer.record(
+                "language_detect",
+                language=verdict.language,
+                probability=round(verdict.probability, 3),
+                speech_sec=round(speech_sec, 2),
+                done=verdict.done,
+            )
+        if verdict.done:
+            self._report_detected_language(verdict.language)
+
+    def _report_detected_language(self, language: str | None) -> None:
+        self._detect_reported = True
+        self.out_queue.put(
+            CaptionUpdate(
+                text="",
+                is_final=False,
+                language=str(self.config.get("language", "en")),
+                ts_mono=time.monotonic(),
+                detection_id=self._detect_active_id,
+                detected_language=language,
+            )
+        )
 
     def _handle_empty_hypothesis(self, audio: np.ndarray, *, language: str) -> None:
         """Descarta el silencio, pero no el audio de una frase a medias.

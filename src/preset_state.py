@@ -262,7 +262,12 @@ def is_modified(
     saved = preset_values(domain, cfg, preset_id)
     if not saved:
         return False
-    return bool(changed_option_keys(domain, saved, live))
+    changed = changed_option_keys(domain, saved, live)
+    loaded = cfg.get("app_preset_keys")
+    if domain == DOMAIN_APP and preset_id == cfg.get("app_preset") and loaded is not None:
+        # Cargado por detección de idioma: lo que no se aplicó no lo ha tocado nadie.
+        changed = [key for key in changed if key in loaded]
+    return bool(changed)
 
 
 def describe(
