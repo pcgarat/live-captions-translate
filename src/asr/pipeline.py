@@ -6,7 +6,7 @@ import queue
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -28,7 +28,7 @@ from src.asr.phrases import (
     join_words,
     split_sentences,
 )
-from src.asr.streaming import LocalAgreementStreamer
+from src.asr.streaming import LocalAgreementStreamer, take_prefix
 from src.asr.translate import Translator, create_translator, translator_fingerprint
 from src.asr.types import CaptionUpdate
 from src.audio.backends import AudioStream
@@ -58,6 +58,8 @@ class _TxJob:
     gen: int = 0
     # Traducción definitiva de una frase cerrada: nunca se descarta por coalescing.
     closes_phrase: bool = False
+    # Tras este cierre sigue en pantalla el principio de la frase siguiente.
+    has_rest: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,21 @@ class AsrPipeline:
             agreement_n=int(profile["agreement_n"]),
             max_latency_sec=float(profile["max_latency_sec"]),
         )
+        # Mismo acuerdo que con el original, sobre la traducción de la frase abierta:
+        # al crecer se retraduce entera y cambia aunque el original ya no lo haga.
+        # Solo alarga lo mostrado: corregirlo aquí duplicaba los cambios en pantalla, y
+        # el cierre de la frase ya trae la traducción definitiva.
+        self._tx_streamer = LocalAgreementStreamer(
+            agreement_n=int(profile["translation_agreement_n"]),
+            max_latency_sec=float(profile["max_latency_sec"]),
+            replaces=False,
+        )
+        # Traducción retenida a la espera de acuerdo: sale al vencer el techo.
+        self._tx_held: CaptionUpdate | None = None
+        # Traducción ya visible de la frase que sigue a un cierre, en caracteres.
+        self._tx_rest_chars = 0
+        # Lo último aplicado. `config` no sirve: el overlay la cambia antes de avisar.
+        self._tx_applied = self._tx_flags()
         self._caption_seq = 0
         self._last_committed = ""
         self._last_ui_committed = ""
@@ -246,6 +263,7 @@ class AsrPipeline:
         with self._tx_pending_lock:
             self._last_tx_committed = ""
             self._tx_checkpoints = []
+            self._reset_agreed_translation()
             self._tx_pending = None
             self._tx_closing.clear()
         self._stall_hypothesis = ""
@@ -295,6 +313,12 @@ class AsrPipeline:
                 "No se pudo precargar el traductor; se intentará en el primer final"
             )
 
+    def _tx_flags(self) -> tuple[bool, str]:
+        return (
+            bool(self.config.get("translation_enabled", False)),
+            str(self.config.get("translation_sticky_mode") or "off").strip().lower(),
+        )
+
     def _sticky_mode(self) -> str:
         with self._tx_lock:
             mode = str(self.config.get("translation_sticky_mode") or "off").strip().lower()
@@ -314,6 +338,8 @@ class AsrPipeline:
         profile = effective_latency_profile(self.config)
         self._streamer.agreement_n = max(1, int(profile["agreement_n"]))
         self._streamer.max_latency_sec = max(0.2, float(profile["max_latency_sec"]))
+        self._tx_streamer.agreement_n = int(profile["translation_agreement_n"])
+        self._tx_streamer.max_latency_sec = self._streamer.max_latency_sec
         if self._pump is not None:
             self._pump.min_chunk_seconds = float(profile["min_chunk_seconds"])
         if self._engine is not None:
@@ -331,9 +357,6 @@ class AsrPipeline:
         """Hot-swap de flags/decode; recrea Translator solo si cambia motor/enable."""
         fingerprint = translator_fingerprint({**self.config, **config})
         with self._tx_lock:
-            prev_sticky = str(
-                self.config.get("translation_sticky_mode") or "off"
-            ).strip().lower()
             for key in (
                 "translation_enabled",
                 "translation_target",
@@ -346,19 +369,20 @@ class AsrPipeline:
             ):
                 if key in config:
                     self.config[key] = config[key]
-            new_sticky = str(
-                self.config.get("translation_sticky_mode") or "off"
-            ).strip().lower()
+            flags = self._tx_flags()
             need_recreate = fingerprint != self._tx_fingerprint
             if need_recreate:
                 self._translator = create_translator(self.config)
                 self._tx_fingerprint = fingerprint
             translator = self._translator
             enabled = bool(self.config.get("translation_enabled", False))
-        if prev_sticky != new_sticky:
+        # Apagada no llegan los cierres: lo guardado puede ser de otra frase.
+        if flags != self._tx_applied:
+            self._tx_applied = flags
             with self._tx_pending_lock:
                 self._last_tx_committed = ""
                 self._tx_checkpoints = []
+                self._reset_agreed_translation()
                 self._tx_pending = None
         if need_recreate and enabled:
             threading.Thread(
@@ -408,6 +432,7 @@ class AsrPipeline:
                 is_partial=job.is_partial,
                 gen=self._tx_job_gen,
                 closes_phrase=job.closes_phrase,
+                has_rest=job.has_rest,
             )
             if scheduled.closes_phrase:
                 # El pendiente era de esta misma frase: el cierre lo sustituye.
@@ -465,6 +490,7 @@ class AsrPipeline:
                     and not self._tx_stop.is_set()
                 ):
                     self._tx_pending_cv.wait(timeout=0.2)
+                    self._release_expired_translation()
                 if self._tx_stop.is_set():
                     return
                 # Los cierres van primero: son de frases anteriores al pendiente.
@@ -499,6 +525,38 @@ class AsrPipeline:
         else:
             self._last_tx_committed = text
 
+    def _reset_agreed_translation(self, *, rest_chars: int = 0) -> None:
+        self._tx_streamer.reset()
+        self._tx_held = None
+        self._tx_rest_chars = rest_chars
+
+    def _agree_translation(self, update: CaptionUpdate) -> CaptionUpdate | None:
+        """Lo que ya se puede enseñar de la frase abierta. Con el lock cogido."""
+        full_es = update.translated_text or ""
+        rest_chars, self._tx_rest_chars = self._tx_rest_chars, 0
+        self._tx_held = None
+        if self._tx_streamer.agreement_n == 1:
+            # Queda apuntado lo visible, por si se sube el acuerdo a media frase.
+            self._tx_streamer.resume(full_es)
+            return update
+        if rest_chars:
+            self._tx_streamer.resume(take_prefix(full_es, rest_chars))
+        shown = self._tx_streamer.push(full_es).committed
+        if shown != full_es:
+            self._tx_held = update
+        return replace(update, translated_text=shown) if shown else None
+
+    def _release_expired_translation(self) -> None:
+        """Enseña lo retenido si venció el techo y no llega más texto. Con el lock."""
+        held = self._tx_held
+        if held is None or self._tx_pending is not None or self._tx_closing:
+            return
+        if self._tx_streamer.expire():
+            self._tx_held = None
+            self.out_queue.put(
+                replace(held, translated_text=self._tx_streamer.committed)
+            )
+
     def _process_closing_job(self, job: _TxJob) -> None:
         """Traduce la frase entera, oración a oración, y cierra su línea."""
         enabled, target_lang, translator, decode = self.translation_snapshot()
@@ -519,6 +577,12 @@ class AsrPipeline:
         with self._tx_pending_lock:
             self._last_tx_committed = ""
             self._tx_checkpoints = []
+            shown_chars = len(self._tx_streamer.committed)
+            self._reset_agreed_translation(
+                rest_chars=max(0, shown_chars - len(translated) - 1)
+                if job.has_rest
+                else 0
+            )
         now = time.monotonic()
         self.out_queue.put(
             CaptionUpdate(
@@ -565,14 +629,16 @@ class AsrPipeline:
                     if self._last_committed.startswith(job.text) or job.is_partial:
                         emit_seq = max(emit_seq, self._caption_seq)
                     emit_ts = time.monotonic()
-                    payload = CaptionUpdate(
-                        text=job.text,
-                        is_final=not job.is_partial,
-                        language=job.language,
-                        ts_mono=emit_ts,
-                        translated_text=plan.emit_es,
-                        seq=emit_seq,
-                        translation_append=False,
+                    payload = self._agree_translation(
+                        CaptionUpdate(
+                            text=job.text,
+                            is_final=not job.is_partial,
+                            language=job.language,
+                            ts_mono=emit_ts,
+                            translated_text=plan.emit_es,
+                            seq=emit_seq,
+                            translation_append=False,
+                        )
                     )
                     self._advance_tx_state(
                         sticky=True, text=job.text, full_es=plan.emit_es
@@ -586,7 +652,7 @@ class AsrPipeline:
                             gen=job.gen,
                             decode_ms=0.0,
                             chars_in=0,
-                            chars_out=len(plan.emit_es),
+                            chars_out=len(payload.translated_text or ""),
                             is_partial=job.is_partial,
                             reused_checkpoint=True,
                             ts_mono=payload.ts_mono,
@@ -657,6 +723,8 @@ class AsrPipeline:
                         seq=emit_seq,
                         translation_append=append,
                     )
+                    if sticky:
+                        payload = self._agree_translation(payload)
                     self._advance_tx_state(
                         sticky=sticky, text=job.text, full_es=full_es if sticky else None
                     )
@@ -702,6 +770,7 @@ class AsrPipeline:
         seq: int,
         is_partial: bool,
         closes_phrase: bool = False,
+        has_rest: bool = False,
     ) -> None:
         translation_enabled, target_lang, _, _ = self.translation_snapshot()
         src = language.strip().lower()
@@ -715,6 +784,7 @@ class AsrPipeline:
                 language=language,
                 is_partial=is_partial,
                 closes_phrase=closes_phrase,
+                has_rest=has_rest,
             )
         )
 
@@ -1015,7 +1085,13 @@ class AsrPipeline:
         self._capture.buffer.discard(
             int(cut_time(words, cut, audio_sec) * sample_rate)
         )
-        self._close_phrase(join_words(words[:cut]), language=language)
+        closed = join_words(words[:cut])
+        rest = join_words(words[cut:])
+        # Lo confirmado más allá del corte ya se ve: sigue confirmado en la frase nueva.
+        seen = take_prefix(
+            rest, len(self._streamer.committed) - len(closed) - 1
+        )
+        self._close_phrase(closed, language=language, has_rest=bool(seen))
         if self._tracer is not None:
             self._tracer.buffer_trim(
                 keep_sec=self._capture.buffer.duration_seconds()
@@ -1023,15 +1099,17 @@ class AsrPipeline:
 
         # El resto ya estaba en pantalla: reemitirlo en el mismo ciclo evita que
         # desaparezca hasta la siguiente inferencia.
-        rest = join_words(words[cut:])
         if rest:
+            self._streamer.resume(seen)
             result = self._streamer.push(rest)
-            if result.newly_committed:
+            if result.committed:
                 self._emit_committed(
                     result.committed, language=language, now=time.monotonic()
                 )
 
-    def _close_phrase(self, text: str, *, language: str) -> None:
+    def _close_phrase(
+        self, text: str, *, language: str, has_rest: bool = False
+    ) -> None:
         self._streamer.reset()
         self._stall_hypothesis = ""
         self._last_committed = ""
@@ -1053,4 +1131,5 @@ class AsrPipeline:
             seq=self._caption_seq,
             is_partial=False,
             closes_phrase=True,
+            has_rest=has_rest,
         )

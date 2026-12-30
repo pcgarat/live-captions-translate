@@ -9,16 +9,25 @@
   "latency_mode": "stable",
   "latency_profiles": {
     "stable": {
-      "agreement_n": 1,
-      "max_latency_sec": 0.4,
-      "min_chunk_seconds": 0.8,
+      "agreement_n": 3,
+      "translation_agreement_n": 2,
+      "max_latency_sec": 10.0,
+      "min_chunk_seconds": 0.5,
+      "beam_size": 5
+    },
+    "balanced": {
+      "agreement_n": 2,
+      "translation_agreement_n": 2,
+      "max_latency_sec": 1.5,
+      "min_chunk_seconds": 0.5,
       "beam_size": 5
     },
     "low": {
       "agreement_n": 1,
-      "max_latency_sec": 1.5,
-      "min_chunk_seconds": 0.35,
-      "beam_size": 1
+      "translation_agreement_n": 1,
+      "max_latency_sec": 0.5,
+      "min_chunk_seconds": 0.5,
+      "beam_size": 5
     }
   },
   "installed_languages": [
@@ -82,8 +91,8 @@
   "opt_perf_metrics": true,
   "opt_short_caption_beam_cap": true,
   "debug_hud": false,
-  "min_chunk_seconds": 0.8,
-  "agreement_n": 1,
-  "max_latency_sec": 0.4,
+  "min_chunk_seconds": 0.5,
+  "agreement_n": 3,
+  "max_latency_sec": 10.0,
   "app_preset": "video-en-es"
 }

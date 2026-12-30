@@ -12,7 +12,12 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 
 from src.asr.languages import AVAILABLE_LANGUAGES, language_label
 from src.asr.types import CaptionUpdate
-from src.config import list_app_preset_ids
+from src.config import (
+    LATENCY_SLIDER_MODES,
+    WHISPER_MODELS,
+    latency_preset_label,
+    list_app_preset_ids,
+)
 from src.debug.live_metrics import PERF, format_perf_chip
 from src.debug.trace import debug_hud_enabled, debug_trace_enabled
 from src.debug.vram import query_vram
@@ -41,8 +46,65 @@ _CHROME_HIDE_DELAY_MS = 400
 # Aparición/desaparición del chrome (overlay; captions y ventana fijos).
 _CHROME_ANIM_MS = 200
 
+_SLIDER_HANDLE_PX = 12
+
 # (left, right, top, bottom)
 ResizeEdge = tuple[bool, bool, bool, bool]
+
+
+class _ModelComboBox(QtWidgets.QComboBox):
+    """Solo se elige en la lista: cada cambio recarga Whisper.
+
+    Cerrado, un `QComboBox` cambia de valor con la rueda, las flechas o una letra.
+    """
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        key = QtCore.Qt.Key
+        if event.key() in (key.Key_Down, key.Key_Up, key.Key_Space, key.Key_Return):
+            self.showPopup()
+        else:
+            event.ignore()
+
+
+class _StepSlider(QtWidgets.QSlider):
+    """Pocas posiciones: un clic salta a la más cercana, no una página cada vez."""
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self.setSliderPosition(
+            QtWidgets.QStyle.sliderValueFromPosition(
+                self.minimum(),
+                self.maximum(),
+                round(event.position().x()) - _SLIDER_HANDLE_PX // 2,
+                self.width() - _SLIDER_HANDLE_PX,
+            )
+        )
+        # Qt solo cuenta la pulsación si cae dentro del tirador, que es más pequeño
+        # que el widget: se la damos en su centro, venga de donde venga.
+        option = QtWidgets.QStyleOptionSlider()
+        self.initStyleOption(option)
+        handle = self.style().subControlRect(
+            QtWidgets.QStyle.ComplexControl.CC_Slider,
+            option,
+            QtWidgets.QStyle.SubControl.SC_SliderHandle,
+            self,
+        )
+        super().mousePressEvent(
+            QtGui.QMouseEvent(
+                event.type(),
+                QtCore.QPointF(handle.center()),
+                event.globalPosition(),
+                event.button(),
+                event.buttons(),
+                event.modifiers(),
+            )
+        )
+        event.accept()
 
 
 class SubtitleOverlay(QtWidgets.QWidget):
@@ -56,6 +118,8 @@ class SubtitleOverlay(QtWidgets.QWidget):
         on_restart_pipeline: Callable[[], None] | None = None,
         on_translation_changed: Callable[[], None] | None = None,
         on_apply_app_preset: Callable[[str | None], str | None] | None = None,
+        on_change_model: Callable[[str], None] | None = None,
+        on_change_latency: Callable[[str], None] | None = None,
         on_detect_language: Callable[[], None] | None = None,
         on_language_detected: Callable[[str | None, int], None] | None = None,
         on_cancel_detection: Callable[[], None] | None = None,
@@ -69,10 +133,13 @@ class SubtitleOverlay(QtWidgets.QWidget):
         self.on_restart_pipeline = on_restart_pipeline
         self.on_translation_changed = on_translation_changed
         self.on_apply_app_preset = on_apply_app_preset
+        self.on_change_model = on_change_model
+        self.on_change_latency = on_change_latency
         self.on_detect_language = on_detect_language
         self.on_language_detected = on_language_detected
         self.on_cancel_detection = on_cancel_detection
         self._detecting_language = False
+        self._loading_model = False
         self._loading_preset_selector = False
         self._final_text = ""
         self._partial_text = ""
@@ -283,6 +350,42 @@ class SubtitleOverlay(QtWidgets.QWidget):
         # Reelegir el activo no cambia el índice, pero también es elegir a mano.
         self.preset_selector.activated.connect(self._cancel_detection)
         top.addWidget(self.preset_selector)
+
+        self.model_selector = _ModelComboBox()
+        self.model_selector.setObjectName("modelSelector")
+        self.model_selector.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.model_selector.setToolTip(
+            "Modelo de transcripción: al elegirlo se recarga Whisper"
+        )
+        self.model_selector.setAccessibleName("Modelo de transcripción")
+        self.model_selector.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        self.model_selector.activated.connect(self._on_model_selected)
+        top.addWidget(self.model_selector)
+
+        self.latency_slider = _StepSlider(QtCore.Qt.Orientation.Horizontal)
+        self.latency_slider.setObjectName("latencySlider")
+        self.latency_slider.setRange(0, len(LATENCY_SLIDER_MODES) - 1)
+        self.latency_slider.setPageStep(1)
+        # Se aplica al soltar, no en cada posición por la que pasa.
+        self.latency_slider.setTracking(False)
+        self.latency_slider.setFixedWidth(72)
+        self.latency_slider.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.latency_slider.setToolTip(
+            "Izquierda, estable: el texto tarda más y casi no se corrige.\n"
+            "Derecha, fluido: aparece antes y se corrige sobre la marcha."
+        )
+        self.latency_slider.setAccessibleName("De estable a fluido")
+        self.latency_slider.sliderMoved.connect(self._show_latency_position)
+        self.latency_slider.sliderReleased.connect(self._on_latency_picked)
+        self.latency_slider.valueChanged.connect(self._on_latency_picked)
+        top.addWidget(self.latency_slider)
+        self.latency_label = QtWidgets.QLabel("")
+        self.latency_label.setObjectName("latencyLabel")
+        self.latency_label.setMinimumWidth(72)
+        top.addWidget(self.latency_label)
+        self._sync_model_and_latency()
         top.addStretch(1)
 
         self.settings_btn = QtWidgets.QPushButton("⚙")
@@ -540,9 +643,38 @@ class SubtitleOverlay(QtWidgets.QWidget):
         if self.chrome_spacer.height() != h:
             self.chrome_spacer.setFixedHeight(h)
 
+    def _fit_chrome_width(self, width: int) -> None:
+        """En ventanas estrechas esconde controles enteros, no los aplasta."""
+        optional = (
+            self.latency_label,
+            self.model_selector,
+            self.latency_slider,
+            self.preset_selector,
+        )
+        bar = self.chrome_bar.layout()
+        assert bar is not None
+
+        def room(widget: QtWidgets.QWidget) -> int:
+            size = widget.sizeHint().expandedTo(widget.minimumSize())
+            return size.boundedTo(widget.maximumSize()).width() + bar.spacing()
+
+        margins = bar.contentsMargins()
+        needed = margins.left() + margins.right()
+        needed += sum(
+            room(widget)
+            for i in range(bar.count())
+            if (widget := bar.itemAt(i).widget()) is not None
+        )
+        for widget in optional:
+            fits = needed <= width
+            widget.setVisible(fits)
+            if not fits:
+                needed -= room(widget)
+
     def _position_chrome_bar(self) -> None:
         """Chrome absoluto sobre el spacer; altura visible = slot."""
         rest = self._chrome_rest_rect()
+        self._fit_chrome_width(rest.width())
         h = max(0, min(self._chrome_slot_px, _CHROME_CONTROLS_HEIGHT))
         self.chrome_bar.setGeometry(rest.x(), rest.y(), rest.width(), h)
         t = h / _CHROME_CONTROLS_HEIGHT if _CHROME_CONTROLS_HEIGHT else 0.0
@@ -1015,7 +1147,21 @@ class SubtitleOverlay(QtWidgets.QWidget):
                 {family_qss}
                 font-style: italic;
             }}
-            QLabel#langLabel {{
+            QSlider#latencySlider::groove:horizontal {{
+                height: 4px;
+                border-radius: 2px;
+                background: {partial_rgba};
+            }}
+            QSlider#latencySlider::handle:horizontal {{
+                width: {_SLIDER_HANDLE_PX}px;
+                margin: -4px 0;
+                border-radius: {_SLIDER_HANDLE_PX // 2}px;
+                background: {font_color};
+            }}
+            QSlider#latencySlider::handle:horizontal:hover {{
+                background: #ffd27a;
+            }}
+            QLabel#langLabel, QLabel#latencyLabel {{
                 color: {partial_rgba};
                 font-size: 12px;
             }}
@@ -1047,7 +1193,7 @@ class SubtitleOverlay(QtWidgets.QWidget):
                 border-color: {font_color};
                 background: rgba(255, 255, 255, 0.12);
             }}
-            QComboBox#presetSelector {{
+            QComboBox#presetSelector, QComboBox#modelSelector {{
                 background: transparent;
                 color: {partial_rgba};
                 border: 1px solid {partial_rgba};
@@ -1056,11 +1202,13 @@ class SubtitleOverlay(QtWidgets.QWidget):
                 font-weight: 600;
                 padding: 2px 18px 2px 6px;
             }}
-            QComboBox#presetSelector::drop-down {{
+            QComboBox#presetSelector::drop-down,
+            QComboBox#modelSelector::drop-down {{
                 border: none;
                 width: 16px;
             }}
-            QComboBox#presetSelector QAbstractItemView {{
+            QComboBox#presetSelector QAbstractItemView,
+            QComboBox#modelSelector QAbstractItemView {{
                 background: #2b2b2b;
                 color: #f0f0f0;
                 selection-background-color: #3584e4;
@@ -1099,6 +1247,7 @@ class SubtitleOverlay(QtWidgets.QWidget):
         self.translate_btn.setChecked(bool(config.get("translation_enabled", False)))
         self.translate_btn.blockSignals(False)
         self._refresh_preset_selector()
+        self._sync_model_and_latency()
         if not self._show_partials():
             self._partial_text = ""
         self.setMinimumSize(_MIN_WINDOW_WIDTH, self._min_window_height())
@@ -1219,6 +1368,8 @@ class SubtitleOverlay(QtWidgets.QWidget):
             self.on_translation_changed()
 
     def _show_language_menu(self) -> None:
+        if self._loading_model:
+            return
         self._reveal_chrome()
         menu = QtWidgets.QMenu(self)
         for lang in AVAILABLE_LANGUAGES:
@@ -1245,13 +1396,47 @@ class SubtitleOverlay(QtWidgets.QWidget):
         finally:
             self._loading_preset_selector = False
 
+    def _sync_model_and_latency(self) -> None:
+        model = str(self.config.get("model") or "")
+        self.model_selector.clear()
+        self.model_selector.addItems(WHISPER_MODELS)
+        if model and model not in WHISPER_MODELS:
+            self.model_selector.addItem(model)
+        self.model_selector.setCurrentText(model)
+
+        mode = str(self.config.get("latency_mode") or "stable")
+        # Un perfil propio no tiene sitio en la escala: el tirador se queda en medio
+        # y la etiqueta lleva su nombre.
+        known = mode in LATENCY_SLIDER_MODES
+        position = LATENCY_SLIDER_MODES.index(mode) if known else 1
+        self.latency_slider.blockSignals(True)
+        self.latency_slider.setValue(position)
+        self.latency_slider.blockSignals(False)
+        self._set_latency_label(mode)
+
+    def _set_latency_label(self, mode: str) -> None:
+        self.latency_label.setText(latency_preset_label(mode).split(" — ")[0])
+
+    def _show_latency_position(self, position: int) -> None:
+        self._set_latency_label(LATENCY_SLIDER_MODES[position])
+
+    def _on_latency_picked(self, _value: int = 0) -> None:
+        mode = LATENCY_SLIDER_MODES[self.latency_slider.sliderPosition()]
+        self._set_latency_label(mode)
+        if self.on_change_latency is not None:
+            self.on_change_latency(mode)
+
+    def _on_model_selected(self, _index: int = 0) -> None:
+        if self.on_change_model is not None:
+            self.on_change_model(self.model_selector.currentText())
+
     def _on_preset_selected(self, _index: int = 0) -> None:
         if self._loading_preset_selector or self.on_apply_app_preset is None:
             return
         preset_id = self.preset_selector.currentData()
         warning = self.on_apply_app_preset(preset_id)
         if warning:
-            self._show_notice(warning)
+            self.show_notice(warning)
 
     def _set_language(self, language: str) -> None:
         lang = language.strip().lower() or "en"
@@ -1391,7 +1576,7 @@ class SubtitleOverlay(QtWidgets.QWidget):
             and self._phrase_final.startswith(item_text)
         )
 
-    def _show_notice(self, message: str, *, duration_ms: int = 8000) -> None:
+    def show_notice(self, message: str, *, duration_ms: int = 8000) -> None:
         text = message.strip()
         if not text:
             return
@@ -1403,13 +1588,31 @@ class SubtitleOverlay(QtWidgets.QWidget):
         """Estado de la detección. El aviso dura lo que ella: no hay subtítulos."""
         was_active = self._detecting_language
         self._detecting_language = active
-        self.detect_btn.setEnabled(not active)
+        self.detect_btn.setEnabled(not active and not self._loading_model)
         if active:
-            self._show_notice("Detectando idioma…")
+            self.show_notice("Detectando idioma…")
             self._notice_timer.stop()
         elif message:
-            self._show_notice(message, duration_ms=4000)
+            self.show_notice(message, duration_ms=4000)
         elif was_active:
+            self._clear_notice()
+
+    def set_model_loading(self, message: str | None) -> None:
+        """Con mensaje: hay una carga en marcha. None: terminó.
+
+        Mientras dura se apaga lo que reiniciaría el ASR a la vez.
+        """
+        self._loading_model = message is not None
+        for widget in (self.preset_selector, self.model_selector, self.settings_btn):
+            widget.setEnabled(not self._loading_model)
+        self.detect_btn.setEnabled(
+            not self._loading_model and not self._detecting_language
+        )
+        self._act_settings.setEnabled(not self._loading_model)
+        if message:
+            self.show_notice(message)
+            self._notice_timer.stop()
+        else:
             self._clear_notice()
 
     def _cancel_detection(self, _index: int = 0) -> None:
@@ -1450,7 +1653,7 @@ class SubtitleOverlay(QtWidgets.QWidget):
                 updated = True
                 continue
             if item.notice:
-                self._show_notice(item.notice)
+                self.show_notice(item.notice)
             if item.detection_id is not None:
                 if self.on_language_detected is not None:
                     self.on_language_detected(item.detected_language, item.detection_id)

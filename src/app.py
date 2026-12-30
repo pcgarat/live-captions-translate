@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import queue
 import sys
+import threading
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 
 # En GNOME/Wayland, "siempre encima" de Qt suele fallar. XWayland (xcb) sí respeta
@@ -12,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+from src.asr.engine import download_whisper
 from src.asr.languages import AVAILABLE_LANGUAGES
 from src.asr.pipeline import AsrPipeline
 from src.asr.types import CaptionUpdate
@@ -71,6 +74,13 @@ class AppController:
         self.overlay: SubtitleOverlay | None = None
         self._shutting_down = False
         self._settings_open = False
+        # Carga de modelo desde el overlay: (hilo, [error], callback en el hilo de Qt).
+        self._background: (
+            tuple[threading.Thread, list[str | None], Callable[[str | None], None]]
+            | None
+        ) = None
+        self._background_timer: QtCore.QTimer | None = None
+        self._loading_pipeline: AsrPipeline | None = None
         # Resultado que llegó con Ajustes abierto: (idioma o None, id de detección).
         self._deferred_detection: tuple[str | None, int] | None = None
         self._tracer: SessionTracer | None = None
@@ -119,6 +129,8 @@ class AppController:
             on_restart_pipeline=self._restart_pipeline_safe,
             on_translation_changed=self._hot_swap_translator,
             on_apply_app_preset=self.apply_app_preset_from_overlay,
+            on_change_model=self.change_model,
+            on_change_latency=self.change_latency_mode,
             on_detect_language=self.detect_language,
             on_language_detected=self._on_language_detected,
             on_cancel_detection=self._cancel_language_detection,
@@ -174,6 +186,10 @@ class AppController:
         if detect_language and self.overlay is not None:
             self.overlay.set_detecting_language(True)
 
+    @property
+    def loading_model(self) -> bool:
+        return self._background is not None
+
     def detect_language(self) -> None:
         """Botón del overlay: vuelve a detectar el idioma de lo que suena."""
         assert self.overlay is not None
@@ -193,6 +209,9 @@ class AppController:
     def _on_language_detected(self, language: str | None, detection_id: int) -> None:
         assert self.overlay is not None
         if self.pipeline is None or not self.pipeline.awaits_detection(detection_id):
+            return
+        if self.loading_model:
+            # Podría reiniciar el ASR en plena carga; el pipeline nuevo la repite.
             return
         if self._settings_open:
             self._deferred_detection = (language, detection_id)
@@ -410,6 +429,165 @@ class AppController:
     def apply_app_preset_from_overlay(self, preset_id: str | None) -> str | None:
         return self._apply_app_preset(preset_id)
 
+    def change_model(self, model: str) -> None:
+        """Selector del overlay. Si el modelo no carga, vuelve al anterior.
+
+        Primero se descarga, con los subtítulos en marcha, y luego se carga. Todo
+        fuera del hilo de Qt; la config solo cambia cuando el modelo funciona.
+        """
+        assert self.overlay is not None
+        if self.loading_model or (
+            self._asr_running() and model == self.config.get("model")
+        ):
+            return
+        self.overlay.set_model_loading(
+            f"Preparando {model}… Si no está descargado, puede tardar."
+        )
+
+        def downloaded(error: str | None) -> None:
+            if error is None:
+                self._load_model(model)
+                return
+            if self._asr_running() and self.pipeline.detecting_language:
+                # Si el resultado llegó durante la descarga, se descartó.
+                self.pipeline.request_language_detection()
+            self._end_model_change(f"No se pudo descargar {model}", error)
+
+        self._run_in_background(lambda: download_whisper(model), downloaded)
+
+    def _asr_running(self) -> bool:
+        return self.pipeline is not None and self.pipeline.running
+
+    def _load_model(self, model: str) -> None:
+        """Para el ASR y carga `model`; si falla, el que había."""
+        assert self.overlay is not None
+        fallback = str(self.config.get("model")) if self._asr_running() else None
+        detecting = self._asr_running() and self.pipeline.detecting_language
+        self._cancel_language_detection()
+        if self.pipeline is not None:
+            self.pipeline.stop()
+            # Hasta que cargue el nuevo, nadie más toca un pipeline a medias.
+            self.pipeline = None
+        self._drain_caption_queue()
+        self.overlay.reset_caption_stream()
+
+        def loaded(error: str | None) -> None:
+            if error is None:
+                self._adopt_loaded_pipeline(model, detecting)
+                self._end_model_change()
+                return
+            self._discard_loading_pipeline()
+            title = f"No se pudo cargar {model}"
+            if fallback is None:
+                self._end_model_change(title, error)
+                return
+
+            def restored(second_error: str | None) -> None:
+                if second_error is None:
+                    self._adopt_loaded_pipeline(fallback, detecting)
+                else:
+                    self._discard_loading_pipeline()
+                self._end_model_change(title, error)
+
+            self._start_loading(fallback, restored)
+
+        self._start_loading(model, loaded)
+
+    def _start_loading(self, model: str, done: Callable[[str | None], None]) -> None:
+        assert self.overlay is not None
+        self.overlay.set_model_loading(f"Cargando {model}…")
+        # Con su propia copia de la config: la viva puede cambiar mientras carga.
+        self._loading_pipeline = AsrPipeline(
+            validate_config({**self.config, "model": model}),
+            self.queue,
+            tracer=self._tracer,
+        )
+        self._run_in_background(self._loading_pipeline.start, done)
+
+    def _discard_loading_pipeline(self) -> None:
+        if self._loading_pipeline is not None:
+            self._loading_pipeline.stop()
+            self._loading_pipeline = None
+
+    def _adopt_loaded_pipeline(self, model: str, detecting: bool) -> None:
+        assert self.overlay is not None and self._loading_pipeline is not None
+        self.pipeline, self._loading_pipeline = self._loading_pipeline, None
+        self.config = self._merge_live_geometry({**self.config, "model": model}, None)
+        # El deslizador y «ES» siguen activos durante la carga.
+        self._hot_swap_translator()
+        self.pipeline.apply_latency_settings(self.config)
+        self._save_config(
+            self.config, trace_reason="overlay_model", trace_applied="asr_restart"
+        )
+        if detecting:
+            self.pipeline.request_language_detection()
+
+    def _end_model_change(self, failure: str = "", detail: str = "") -> None:
+        """Reactiva los controles y cuenta cómo ha quedado."""
+        assert self.overlay is not None
+        self.overlay.set_model_loading(None)
+        self.config.update(
+            window_pos=self.overlay.current_position(),
+            window_width=self.overlay.width(),
+            window_height=self.overlay.height(),
+        )
+        # Si no ha cambiado, el selector vuelve a mostrar el modelo de la config.
+        self.overlay.apply_config(self.config)
+        detecting = self.pipeline is not None and self.pipeline.detecting_language
+        if detecting:
+            self.overlay.set_detecting_language(True)
+        model = self.config.get("model")
+        if failure and self._asr_running():
+            self.overlay.show_notice(f"{failure}; se mantiene {model}.")
+        elif failure:
+            self.overlay.show_notice(
+                f"{failure} y no hay subtítulos. Elige un modelo para reintentar."
+            )
+        elif not detecting:
+            self.overlay.show_notice(f"Modelo: {model}", duration_ms=3000)
+        if failure:
+            QtWidgets.QMessageBox.warning(self.overlay, failure, detail)
+
+    def _run_in_background(
+        self, work: Callable[[], None], done: Callable[[str | None], None]
+    ) -> None:
+        """Ejecuta `work` en un hilo y llama a `done(error)` en el de Qt."""
+        # Solo el texto: la excepción retendría el modelo, y con él la VRAM.
+        outcome: list[str | None] = ["La carga se interrumpió."]
+
+        def run() -> None:
+            try:
+                work()
+                outcome[0] = None
+            except Exception as exc:
+                outcome[0] = str(exc) or type(exc).__name__
+
+        thread = threading.Thread(target=run, name="model-loader", daemon=True)
+        self._background = (thread, outcome, done)
+        thread.start()
+        if self._background_timer is None:
+            self._background_timer = QtCore.QTimer(self.overlay)
+            self._background_timer.timeout.connect(self._poll_background)
+        self._background_timer.start(100)
+
+    def _poll_background(self) -> None:
+        assert self._background is not None and self._background_timer is not None
+        thread, outcome, done = self._background
+        if thread.is_alive():
+            return
+        self._background_timer.stop()
+        self._background = None
+        done(outcome[0])
+
+    def change_latency_mode(self, mode: str) -> None:
+        """Deslizador del overlay: se aplica en caliente, sin recargar Whisper."""
+        if mode == self.config.get("latency_mode"):
+            return
+        self._apply_config_runtime(
+            self._merge_live_geometry({**self.config, "latency_mode": mode}, None),
+            trace_reason="overlay_latency",
+        )
+
     def save_app_preset_from_settings(self, settings_dlg: SettingsDialog) -> None:
         live = self._merge_live_geometry(settings_dlg.result_config(), settings_dlg)
         try:
@@ -500,9 +678,15 @@ class AppController:
         self._shutting_down = True
         if self.overlay is not None:
             self._save_config()
+        if self._background_timer is not None:
+            self._background_timer.stop()
         if self.pipeline is not None:
             self.pipeline.stop()
             self.pipeline = None
+        if self._background is not None and not self._background[0].is_alive():
+            # Acabó de cargar justo ahora: ya está capturando audio.
+            self._background = None
+            self._discard_loading_pipeline()
         if self._tracer is not None:
             try:
                 path = self._tracer.flush()
@@ -522,7 +706,12 @@ class AppController:
 def main() -> None:
     try:
         controller = AppController()
-        raise SystemExit(controller.start())
+        code = controller.start()
+        if controller.loading_model:
+            # Python esperaría a que acabe la descarga. La config ya está guardada.
+            sys.stdout.flush()
+            os._exit(code)
+        raise SystemExit(code)
     except Exception:
         traceback.print_exc()
         raise SystemExit(1)

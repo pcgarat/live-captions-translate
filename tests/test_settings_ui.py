@@ -661,7 +661,7 @@ def test_latency_factory_preset_is_clean(qapp: QtWidgets.QApplication) -> None:
     assert _shown(dlg.latency_actions.delete_btn) is False
 
     # Mover el techo de latencia marca el preset como modificado.
-    dlg.max_latency.setValue(dlg.max_latency.value() + 5)
+    dlg.max_latency.setValue(dlg.max_latency.value() - 5)
     dlg._sync_latency_actions()
     assert dlg.latency_preset.currentData() == "stable"
     assert _shown(dlg.latency_actions.save_btn) is False
@@ -673,7 +673,7 @@ def test_latency_factory_preset_is_clean(qapp: QtWidgets.QApplication) -> None:
 def test_latency_restore_discards_the_draft(qapp: QtWidgets.QApplication) -> None:
     dlg = SettingsDialog(None, validate_config({"latency_mode": "stable"}))
     original = dlg.max_latency.value()
-    dlg.max_latency.setValue(original + 5)
+    dlg.max_latency.setValue(original - 5)
     assert dlg._latency_live()["max_latency_sec"] != original / 10.0
 
     dlg._restore_latency_preset()
@@ -711,7 +711,7 @@ def test_latency_own_preset_overwrite_and_delete(
     dlg = SettingsDialog(None, cfg)
     assert dlg.latency_preset.currentData() == "mi-latencia"
 
-    dlg.confidence.setValue(3)
+    dlg.confidence.setValue(5)
     dlg._sync_latency_actions()
     assert _shown(dlg.latency_actions.save_btn) is True
     assert _shown(dlg.latency_actions.save_as_btn) is False
@@ -720,7 +720,7 @@ def test_latency_own_preset_overwrite_and_delete(
         "src.ui.settings.ask_save_choice", lambda *a, **k: CHOICE_OVERWRITE
     )
     dlg._save_latency_clicked()
-    assert dlg.result_config()["latency_profiles"]["mi-latencia"]["agreement_n"] == 3
+    assert dlg.result_config()["latency_profiles"]["mi-latencia"]["agreement_n"] == 5
 
     monkeypatch.setattr(
         QtWidgets.QMessageBox,
@@ -747,8 +747,8 @@ def test_latency_view_values_lists_the_knobs(
     dlg._view_latency_values()
     rows = seen["rows"]
     assert isinstance(rows, dict)
-    assert rows["Techo de latencia"] == "1.5 s"
-    assert rows["Beam size de Whisper"] == "1"
+    assert rows["Techo de latencia"] == "0.5 s"
+    assert rows["Beam size de Whisper"] == "5"
     dlg.close()
 
 

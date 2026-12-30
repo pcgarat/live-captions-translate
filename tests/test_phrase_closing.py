@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from src.asr import pipeline as pipeline_module
-from src.asr.phrases import STALL_SEC, split_sentences
+from src.asr.phrases import STALL_SEC, Word, split_sentences
 from src.asr.pipeline import AsrPipeline
 from src.asr.translate import NullTranslator
 from src.audio.capture import AudioRingBuffer
@@ -43,7 +43,9 @@ def test_new_phrase_translation_waits_for_previous_close() -> None:
             return f"ES:{text}"
 
     q: queue.Queue = queue.Queue()
-    cfg = validate_config({"translation_enabled": True, "language": "en"})
+    cfg = validate_config(
+        {"translation_enabled": True, "language": "en", "latency_mode": "low"}
+    )
     pipeline = AsrPipeline(cfg, q, translator=Blocking())
     pipeline._emit_committed("Old phrase", language="en", now=1.0)
     assert started.wait(timeout=2.0)
@@ -94,3 +96,29 @@ def test_silence_without_open_phrase_is_discarded_at_once() -> None:
     pipeline._handle_empty_hypothesis(audio, language="es")
     assert pipeline._capture.buffer.duration_seconds() == 1.0
     assert pipeline.out_queue.empty()
+
+
+@pytest.mark.parametrize("mode", ["stable", "balanced", "low"])
+def test_closing_keeps_the_start_of_the_next_phrase(mode: str) -> None:
+    pipeline, audio = _pipeline_with_audio(8)
+    pipeline.apply_latency_settings({**pipeline.config, "latency_mode": mode})
+    text = "Hello there. We are here"
+    pipeline._engine = SimpleNamespace(
+        transcribe_words=lambda _audio: [
+            Word(" Hello", 0, 1), Word(" there.", 1, 3), Word(" We", 4, 4.5),
+            Word(" are", 4.5, 5), Word(" here", 5, 5.5), Word(" now", 6, 7),
+        ]
+    )
+    for _ in range(3):
+        result = pipeline._streamer.push(text)
+        if result.newly_committed:
+            pipeline._emit_committed(result.committed, language="en", now=1.0)
+    pipeline.out_queue.queue.clear()
+
+    pipeline._maybe_close_phrase(audio, text, language="en", trim_sec=15.0)
+
+    originals = [i for i in pipeline.out_queue.queue if i.translated_text is None]
+    pipeline._stop_tx_worker()
+    closing, rest = originals[:2]
+    assert (closing.text, closing.reset_display) == ("Hello there.", True)
+    assert rest.text.startswith("We are here") and not rest.reset_display

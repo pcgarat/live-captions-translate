@@ -194,7 +194,7 @@ diseño:
 | `condition_on_previous_text` | `True` | Coherencia entre inferencias de la ventana creciente |
 | `without_timestamps` | `True` | No se consumen timestamps; ahorra decodificación |
 | `vad_filter` | según `use_vad` | Filtrado de silencio delegado a faster-whisper |
-| `beam_size` | 5 en `stable`, 1 en `low` | Derivado del modo de latencia, no configurable por separado |
+| `beam_size` | 5 en los tres modos de fábrica | Viaja en el perfil de latencia, no configurable por separado |
 
 ### Ciclo del hilo ASR
 
@@ -258,12 +258,15 @@ stateDiagram-v2
 1. Normaliza la hipótesis (colapso de espacios) y la empuja a una ventana FIFO de tamaño
    `agreement_n`.
 2. `_try_agree()`: prefijo común carácter a carácter de la ventana, pasado por
-   `_safe_commit_prefix()`. Solo amplía `committed` si el candidato lo **extiende**.
+   `_safe_commit_prefix()`. Amplía `committed` si el candidato lo **extiende**. Con
+   `agreement_n` > 1 también lo sustituye si lo contradice y es más largo; el acuerdo de
+   la traducción no lo hace (`replaces=False`).
 3. `_safe_commit_prefix()`: si alguna hipótesis continúa el prefijo con un carácter
    alfanumérico pegado a otro alfanumérico, el corte cae dentro de una palabra; entonces
-   retrocede al último espacio, y si no hay ninguno devuelve vacío.
+   retrocede al último espacio, y si no hay ninguno devuelve vacío. Entre kana o kanji sí
+   se puede cortar.
 4. `_maybe_force_commit()`: si no hubo acuerdo y existe un parcial pendiente desde hace
-   más de `max_latency_sec`, confirma la última hipótesis. Emite delta si extiende el
+   más de `max_latency_sec` desde el último avance, confirma la última hipótesis. Emite delta si extiende el
    committed, o sustituye el committed completo si diverge.
 5. `partial` = `latest[len(committed):]` cuando `latest` empieza por `committed`; si no
    (rewrite total), `partial` es la hipótesis entera.
@@ -282,6 +285,7 @@ stateDiagram-v2
 | Knob | Subirlo | Bajarlo |
 | --- | --- | --- |
 | `agreement_n` | Más estable, menos reescrituras, más latencia de confirmación | Confirma casi cualquier hipótesis: parpadeo |
+| `translation_agreement_n` | La línea traducida casi no se corrige, pero aparece más tarde | Enseña cada retraducción de la frase abierta |
 | `max_latency_sec` | Menos commits prematuros, texto que se hace esperar | Techo de latencia duro, más correcciones visibles |
 | `min_chunk_seconds` | Menos inferencias por segundo, menos carga GPU | Más refresco, RTF al límite |
 
@@ -517,21 +521,29 @@ El modo selecciona el perfil; los knobs efectivos viven en
 validar y existen solo por compatibilidad: editarlos no tiene efecto si el perfil dice
 otra cosa.
 
-Los dos presets de fábrica **se derivan de `config.example.json`** más el `beam_size` del
+`translation_agreement_n` aplica el mismo acuerdo a la **traducción** de la frase abierta
+(`_agree_translation` en `pipeline.py`). Hace falta porque la frase se retraduce entera
+cada vez que crece: aunque el original ya no cambie, el español sí. Solo actúa en los modos
+sticky; en `off` la traducción solo se añade. Al cerrar la frase se enseña siempre entera.
+
+Los tres presets de fábrica **se derivan de `config.example.json`** más el `beam_size` del
 catálogo (`LATENCY_FACTORY_BEAMS`). Una instalación nueva no nace con el preset de fábrica
 ya «modificado» y solo hay un conjunto de valores que mantener.
 
-| Modo | `agreement_n` | `max_latency_sec` | `min_chunk_seconds` | `beam_size` Whisper |
-| --- | --- | --- | --- | --- |
-| `stable` | 1 | 0.4 s | 0.8 s | 5 |
-| `low` | 1 | 1.5 s | 0.35 s | 1 |
+| Modo (deslizador) | `agreement_n` | `translation_agreement_n` | `max_latency_sec` | `min_chunk_seconds` | `beam_size` Whisper |
+| --- | --- | --- | --- | --- | --- |
+| `stable` (Estable) | 3 | 2 | 10 s | 0.5 s | 5 |
+| `balanced` (Equilibrado) | 2 | 2 | 1.5 s | 0.5 s | 5 |
+| `low` (Fluido) | 1 | 1 | 0.5 s | 0.5 s | 5 |
+
+De dónde salen estos valores: spec de la fase 2.15.
 
 Los ids extra en `latency_profiles` son presets **propios**: se sobrescriben, se borran y
 `latency_mode` apunta a cualquiera de ellos. La fábrica es inmutable y se re-sincroniza en
 cada `validate_config`. Una config de fase 1 con los knobs sueltos en la raíz migra a un
 preset propio `personalizado`.
 
-Clamps: `agreement_n` ∈ [1, 5], `max_latency_sec` ∈ [0.2, 3.0] s,
+Clamps: `agreement_n` y `translation_agreement_n` ∈ [1, 5], `max_latency_sec` ∈ [0.2, 10] s,
 `min_chunk_seconds` ∈ [0.2, 5.0] s, `beam_size` ∈ [1, 8].
 
 ### 9.3 Traducción
@@ -542,7 +554,7 @@ Clamps: `agreement_n` ∈ [1, 5], `max_latency_sec` ∈ [0.2, 3.0] s,
 | `translation_target` | `es` | Idioma destino |
 | `translation_sticky_mode` | `committed` | `off` \| `committed` \| `partials` |
 | `translator_model` | `opus-mt-tc-big` | Motor, alias o repositorio CT2 arbitrario |
-| `latency_profiles` | `stable` / `low` (+ propios) | Perfiles de latencia; cada uno incluye `beam_size` |
+| `latency_profiles` | `stable` / `balanced` / `low` (+ propios) | Perfiles de latencia; cada uno incluye `beam_size` |
 | `translation_decode_preset` | `balanced` | Perfil de decodificación activo |
 | `translation_profiles` | fast / balanced / quality / custom (+ propios) | Knobs de decodificación |
 | `installed_languages` | `en, es, fr, de, it, pt` | Idiomas del menú del overlay |
@@ -641,7 +653,8 @@ El diálogo de preferencias no reinicia el proceso. Cada familia de cambios tien
 | Cambio | Ruta | Coste |
 | --- | --- | --- |
 | `language`, `model`, `device`, `compute_type`, `use_vad`, `audio_monitor` | **Reinicio** del pipeline ASR | Recarga de modelo |
-| `latency_mode` y perfiles | `apply_latency_settings` | Reajusta `agreement_n`, `max_latency_sec`, `min_chunk_seconds` y `beam_size` sobre las instancias vivas |
+| `model` desde el overlay | `change_model`: descarga y carga en un hilo, con vuelta atrás | Recarga de modelo, sin bloquear la ventana |
+| `latency_mode` y perfiles | `apply_latency_settings` | Reajusta `agreement_n`, `translation_agreement_n`, `max_latency_sec`, `min_chunk_seconds` y `beam_size` sobre las instancias vivas |
 | Traducción (enable / target / sticky / preset / perfiles) | `apply_translation_settings` | Recrea el `Translator` **solo** si cambia el fingerprint |
 | Presentación y apariencia | Aplicación directa en UI | Ninguno |
 
@@ -728,8 +741,8 @@ make uninstall-user PURGE_CONFIG=1  # elimina también la configuración XDG
 
 1. Reproduce audio en el equipo (navegador, reproductor, videollamada).
 2. En **⚙**, selecciona el monitor de salida (`*.monitor`) y el idioma de origen.
-3. Elige el modo de latencia: `stable` (confirmaciones más firmes) o `low` (respuesta más
-   inmediata, más reescrituras visibles).
+3. En la barra del overlay, elige el modelo de transcripción y mueve el deslizador:
+   Estable (casi sin correcciones), Equilibrado o Fluido (aparece antes, se corrige más).
 4. Activa el destino si quieres traducción y decide qué compone la segunda línea.
 5. Coloca el overlay: arrastre por `startSystemMove()` con respaldo manual por offset, y
    la geometría se persiste con debounce (también al redimensionar, con el borde en píxeles

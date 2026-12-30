@@ -21,10 +21,13 @@ class LocalAgreementStreamer:
         agreement_n: int = 2,
         max_latency_sec: float = 3.0,
         clock: Callable[[], float] | None = None,
+        replaces: bool = True,
     ) -> None:
+        """`replaces`: el acuerdo puede sustituir lo confirmado, no solo alargarlo."""
         self.agreement_n = max(1, int(agreement_n))
         self.max_latency_sec = max(0.2, float(max_latency_sec))
         self._clock = clock or time.monotonic
+        self._replaces = replaces
         self._hypotheses: list[str] = []
         self._committed = ""
         self._pending_since: float | None = None
@@ -38,6 +41,17 @@ class LocalAgreementStreamer:
         self._committed = ""
         self._pending_since = None
 
+    def resume(self, committed: str) -> None:
+        """Empieza de nuevo dando por confirmado un texto que ya se ve."""
+        self.reset()
+        self._committed = committed
+
+    def expire(self) -> str:
+        """Confirma lo último si venció el techo, aunque no llegue nada más."""
+        if not self._hypotheses:
+            return ""
+        return self._maybe_force_commit(self._hypotheses[-1], "")
+
     def push(self, hypothesis: str) -> StreamingResult:
         text = _normalize(hypothesis)
         if not text:
@@ -50,6 +64,9 @@ class LocalAgreementStreamer:
             self._hypotheses = self._hypotheses[-self.agreement_n :]
 
         newly = self._try_agree()
+        if newly:
+            # El techo cuenta desde el último avance, no desde que empezó la frase.
+            self._pending_since = None
         newly = self._maybe_force_commit(text, newly) or newly
 
         latest = self._hypotheses[-1]
@@ -83,6 +100,16 @@ class LocalAgreementStreamer:
         elif not self._committed and agreed:
             newly = agreed.strip()
             self._committed = agreed.strip()
+        elif (
+            self._replaces
+            and self.agreement_n > 1
+            and len(agreed) > len(self._committed)
+            and not agreed.startswith(self._committed)
+        ):
+            # Varias lecturas seguidas contradicen lo confirmado («I think.» → «I
+            # think that we»): sin sustituirlo, el texto se queda parado.
+            newly = agreed
+            self._committed = agreed
         return newly
 
     def _maybe_force_commit(self, latest: str, newly: str) -> str:
@@ -146,6 +173,28 @@ def _is_word_char(char: str) -> bool:
     )
 
 
+def _is_unspaced(char: str) -> bool:
+    """Kana o kanji: se escriben sin espacios y se puede cortar entre caracteres."""
+    return (
+        "\u3005" <= char <= "\u3007"
+        or "\u3040" <= char <= "\u30ff"
+        or "\u3400" <= char <= "\u4dbf"
+        or "\u4e00" <= char <= "\u9fff"
+        or "\uf900" <= char <= "\ufaff"
+    )
+
+
+def _splits_word(before: str, after: str) -> bool:
+    if _is_unspaced(before) or _is_unspaced(after):
+        return False
+    return _is_word_char(before) and _is_word_char(after)
+
+
+def take_prefix(text: str, chars: int) -> str:
+    """Los primeros `chars` caracteres de `text`, sin partir la última palabra."""
+    return _safe_commit_prefix(text[: max(0, chars)], [text])
+
+
 def _safe_commit_prefix(prefix: str, hypotheses: list[str]) -> str:
     """Evita confirmar a mitad de palabra; conserva palabras completas acordadas."""
     if not prefix:
@@ -158,13 +207,15 @@ def _safe_commit_prefix(prefix: str, hypotheses: list[str]) -> str:
         rest = hyp[len(prefix) :]
         if not rest:
             continue
-        if _is_word_char(prefix[-1]) and _is_word_char(rest[0]):
+        if _splits_word(prefix[-1], rest[0]):
             cut_mid_word = True
             break
 
     if not cut_mid_word:
         return prefix.rstrip()
 
-    if " " not in prefix:
-        return ""
-    return prefix.rsplit(" ", 1)[0].rstrip()
+    # Retrocede al último sitio por el que se puede cortar.
+    for i in range(len(prefix) - 1, 0, -1):
+        if prefix[i] == " " or _is_unspaced(prefix[i - 1]):
+            return prefix[:i].rstrip()
+    return ""

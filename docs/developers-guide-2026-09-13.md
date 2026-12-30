@@ -296,7 +296,7 @@ Detalle operativo:
 
 1. **Captura** (`SystemAudioCapture`): `parec` → chunks s16le → float32; ring acotado ≈ `buffer_trimming_sec + 5`.
 2. **Chunking** (`ChunkPump`): no son ventanas disjuntas; cada poll entrega el **buffer entero** acumulado tras esperar `min_chunk_seconds`.
-3. **Whisper**: `task=transcribe`, `condition_on_previous_text=True`, `without_timestamps=True`, `beam_size` = 5 (`stable`) o 1 (`low`).
+3. **Whisper**: `task=transcribe`, `condition_on_previous_text=True`, `without_timestamps=True`, `beam_size` según el perfil de latencia (5 en los de fábrica).
 4. **VAD**: `use_vad` → `vad_filter` en faster-whisper.
 5. **Trim**: si el audio crece demasiado y ya hay committed, conserva cola corta, resetea streamer/TX y avisa al overlay con `reset_display=True`.
 
@@ -399,18 +399,16 @@ El modo elige el perfil; los knobs editables viven en `latency_profiles[latency_
 Los campos top-level `agreement_n` / `max_latency_sec` / `min_chunk_seconds` se **espejan** al validar; la fuente efectiva es el perfil.
 
 
-| Modo     | `agreement_n` | `max_latency_sec` | `min_chunk_seconds` | `beam_size` Whisper |
-| -------- | ------------- | ----------------- | ------------------- | ------------------- |
-| `stable` | 2             | 3.0               | 0.8                 | 5                   |
-| `low`    | 1             | 1.0               | 0.35                | 1                   |
+Los valores de cada modo y cómo se midieron están en `docs/specs/fase2.15-modelo-y-fluidez-en-overlay-2026-12-30.md`.
 
 
 
 | Parámetro           | Rango     | Efecto práctico                  |
 | ------------------- | --------- | -------------------------------- |
-| `latency_mode`      | `stable`  | `low`                            |
+| `latency_mode`      | `stable`  | `balanced`, `low`                |
 | `agreement_n`       | 1–5       | Hipótesis para confirmar prefijo |
-| `max_latency_sec`   | 0.5–5.0 s | Techo de force-commit            |
+| `translation_agreement_n` | 1–5 | Traducciones iguales antes de enseñarla |
+| `max_latency_sec`   | 0.2–10 s  | Techo de force-commit            |
 | `min_chunk_seconds` | 0.2–5.0 s | Intervalo mínimo ChunkPump       |
 
 
