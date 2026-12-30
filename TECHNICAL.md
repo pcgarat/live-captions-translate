@@ -424,8 +424,8 @@ Con traducción activa la línea 1 es el destino y la línea 2 depende de
 | Artefacto | Procedencia | Descarga | En disco | VRAM |
 | --- | --- | --- | --- | --- |
 | Whisper `large-v3-turbo` | `faster_whisper.download_model` | 1,6 GB | 1,6 GB | 992 MB en `int8_float16` |
-| 5 × Opus-MT `tc-big` | ZIP Marian (Object Storage de CSC) → CT2 int8 | ~2,5 GB | ~685 MB | ~0,3 GB por modelo cargado |
-| NLLB 600M / 1.3B *(opcional)* | `snapshot_download` de repos CT2 int8 | 647 MB / 1,4 GB | igual | ~1,1 / ~2,0 GB |
+| 7 × Opus-MT `tc-big` | ZIP Marian (Object Storage de CSC) → CT2 int8 | ~6 GB | ~1,6 GB | ~0,3 GB por modelo cargado |
+| NLLB 600M / 1.3B *(opcional el 1.3B)* | `snapshot_download` de repos CT2 int8 | 647 MB / 1,4 GB | igual | ~1,1 / ~2,0 GB |
 
 `large-v3-turbo` en `int8_float16` iguala en acierto a `medium` con la mitad de memoria y
 menos latencia; `large-v3` completo no cabe junto al traductor en 8 GB con un navegador
@@ -447,6 +447,8 @@ El destino es `$XDG_DATA_HOME/whisper-live-captions/opus-mt`, redirigible con
 | `tc-big-itc-itc` | francés, italiano, portugués, catalán, gallego, rumano | `>>spa<<` (multilingüe) |
 | `tc-big-zle-es` | ruso, ucraniano | — (destino único) |
 | `tc-big-sla-es` | checo, polaco, bielorruso, búlgaro, croata, serbio, bosnio, esloveno, macedonio | — (destino único) |
+| `tc-big-gmq-itc` | sueco | `>>spa<<` (multilingüe) |
+| `tc-big-ar-itc` | árabe | `>>spa<<` (multilingüe) |
 
 El registro es declarativo: añadir un idioma es añadir una fila. La caché se indexa por
 nombre de modelo y no por idioma, porque cada familia comparte directorio. El token de
@@ -464,9 +466,9 @@ sistemática: `sì` → «¿Qué?», `yeah` → «- ¿Qué?», `espera` → «¿
 Opus-MT sale limpio, ocupa ~0,3 GB de VRAM frente a ~2 GB y decodifica en 8 ms frente a 49
 (medido en RTX 4060). NLLB-200 sigue seleccionable, con la limitación de licencia de la §16.
 
-Japonés, hindi, neerlandés, sueco, turco, árabe y coreano no tienen modelo en el registro
-Opus-MT: aunque sea el motor elegido, `create_translator()` usa NLLB-600M para ellos. `make prefetch-models` no lo descarga; se
-baja en el primer uso.
+Japonés, hindi, neerlandés, turco y coreano no tienen modelo en el registro Opus-MT:
+aunque sea el motor elegido, `create_translator()` usa NLLB-600M para ellos, y por eso
+`make prefetch-models` también lo descarga.
 
 ### 8.3 Precarga
 
@@ -749,13 +751,13 @@ sola línea en pantalla.
 | `video-hr-es` | croata | | `video-sr-es` | serbio |
 | `video-bs-es` | bosnio | | `video-sl-es` | esloveno |
 | `video-mk-es` | macedonio | | `video-nl-es` | neerlandés (NLLB-600M) |
-| `video-sv-es` | sueco (NLLB-600M) | | `video-tr-es` | turco (NLLB-600M) |
-| `video-ar-es` | árabe (NLLB-600M) | | `video-ko-es` | coreano (NLLB-600M) |
+| `video-sv-es` | sueco | | `video-tr-es` | turco (NLLB-600M) |
+| `video-ar-es` | árabe | | `video-ko-es` | coreano (NLLB-600M) |
 | `video-es` | español (solo transcribe) | | | |
 
 `video-es` detecta que origen y destino coinciden y **no carga el traductor**. Los pares
 en/de/fr/it/pt están medidos en RTX 4060; el resto de idiomas con Opus-MT usan el mismo
-motor y catálogo sin medición propia en ese hardware, y ja/hi/nl/sv/tr/ar/ko traducen con
+motor y catálogo sin medición propia en ese hardware, y ja/hi/nl/tr/ko traducen con
 NLLB-600M (§8.2).
 
 ---

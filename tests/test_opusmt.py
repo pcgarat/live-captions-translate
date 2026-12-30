@@ -6,8 +6,10 @@ from typing import Any
 import pytest
 
 from src.asr.opusmt import (
+    AR_ES,
     DE_ES,
     EN_ES,
+    GMQ_ES,
     ITC_ES,
     OPUS_MT_REGISTRY,
     REQUIRED_FILES,
@@ -87,13 +89,29 @@ def test_registry_shares_one_model_for_slavic_languages() -> None:
     assert ZLE_ES.target_token is None and SLA_ES.target_token is None
 
 
+def test_swedish_and_arabic_use_multi_target_models() -> None:
+    assert OPUS_MT_REGISTRY["sv"] is GMQ_ES
+    assert OPUS_MT_REGISTRY["ar"] is AR_ES
+    assert GMQ_ES.target_token == AR_ES.target_token == ">>spa<<"
+
+
+def test_romanian_cedilla_is_normalized_to_comma_below() -> None:
+    backend = _Backend()
+    _wired("ro", backend).translate("Oraşul şi ţara", "ro", "es")
+    assert backend.sources == [[">>spa<<", "\u2581Orașul", "\u2581și", "\u2581țara"]]
+    # En turco la cedilla es la letra correcta; ningún otro idioma se toca.
+    backend = _Backend()
+    _wired("fr", backend).translate("ş", "fr", "es")
+    assert backend.sources == [[">>spa<<", "\u2581ş"]]
+
+
 def test_required_models_dedupes() -> None:
     assert required_models(["fr", "it", "pt"]) == [ITC_ES]
     assert required_models(["en", "fr", "de", "it", "pt"]) == [EN_ES, ITC_ES, DE_ES]
     assert required_models(["cs", "pl"]) == [SLA_ES]
     # Idiomas sin modelo (o vacíos) no rompen ni cuelan entradas.
     assert required_models(["es", "", "ja", "hi"]) == []
-    assert required_models() == [EN_ES, DE_ES, ITC_ES, ZLE_ES, SLA_ES]
+    assert required_models() == [EN_ES, DE_ES, ITC_ES, ZLE_ES, SLA_ES, GMQ_ES, AR_ES]
 
 
 def test_models_dir_honours_env(monkeypatch: Any, tmp_path: Path) -> None:
@@ -138,7 +156,7 @@ def test_convert_is_noop_when_already_present(monkeypatch: Any, tmp_path: Path) 
 
 def test_zip_urls_point_at_the_2022_models() -> None:
     """Los `*-bible-big-*` de 2024 arrastran artefactos de subtítulos: no usarlos."""
-    for model in (EN_ES, DE_ES, ITC_ES, ZLE_ES, SLA_ES):
+    for model in required_models():
         assert model.url.startswith("https://object.pouta.csc.fi/Tatoeba-MT-models/")
         assert "opusTCv20210807" in model.url
         assert "bible" not in model.url
@@ -158,7 +176,7 @@ def test_factory_returns_marian_for_opus_mt_alias() -> None:
     assert not t.is_loaded
 
 
-@pytest.mark.parametrize("lang", ["ja", "hi", "nl", "sv", "tr", "ar", "ko"])
+@pytest.mark.parametrize("lang", ["ja", "hi", "nl", "tr", "ko"])
 def test_factory_falls_back_to_nllb_without_opus_model(lang: str) -> None:
     t = create_translator(
         {

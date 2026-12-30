@@ -79,6 +79,19 @@ SLA_ES = OpusMtModel(
     name="tc-big-sla-es",
     zip_path="sla-spa/opusTCv20210807_transformer-big_2022-09-15.zip",
 )
+# Nórdico → itálico y árabe → itálico: multilingües en destino, así que llevan token.
+# En frases cortas ganan con claridad a NLLB («Vänta.» → «Espera.» y no «¿Qué
+# quieres decir?»; «نعم.» → «Sí.» y no «- Sí, es cierto.»).
+GMQ_ES = OpusMtModel(
+    name="tc-big-gmq-itc",
+    zip_path="gmq-itc/opusTCv20210807_transformer-big_2022-08-09.zip",
+    target_token=">>spa<<",
+)
+AR_ES = OpusMtModel(
+    name="tc-big-ar-itc",
+    zip_path="ara-itc/opusTCv20210807_transformer-big_2022-07-28.zip",
+    target_token=">>spa<<",
+)
 
 # Registro declarativo: añadir un idioma es añadir una fila. Las familias
 # comparten directorio, así que la caché se indexa por nombre de modelo y no por
@@ -104,7 +117,13 @@ OPUS_MT_REGISTRY: dict[str, OpusMtModel] = {
     "bs": SLA_ES,
     "sl": SLA_ES,
     "mk": SLA_ES,
+    "sv": GMQ_ES,
+    "ar": AR_ES,
 }
+
+# Rumano con cedilla (ş/ţ, grafía heredada) → con coma (ș/ț), que es la que conoce el
+# vocabulario: con cedilla «maşini» (coches) se traducía como «vida».
+_RO_COMMA_BELOW = str.maketrans("şţŞŢ", "șțȘȚ")
 
 REQUIRED_FILES = ("model.bin", "config.json", "source.spm", "target.spm")
 
@@ -275,6 +294,8 @@ class MarianCt2Translator:
 
         translator, source, target = self._ensure(model)
         params = decode or {}
+        if src == "ro":
+            cleaned = cleaned.translate(_RO_COMMA_BELOW)
         tokens = source.encode(cleaned, out_type=str)
         if model.target_token:
             tokens = [model.target_token, *tokens]

@@ -187,3 +187,24 @@ def test_save_on_factory_preset_is_rejected() -> None:
         raise AssertionError("expected factory overwrite rejected")
     except ValueError as exc:
         assert "fábrica" in str(exc).lower()
+
+
+def test_user_preset_shadowed_by_new_factory_id_is_renamed() -> None:
+    """Añadir un idioma no puede borrar un preset propio con el mismo id."""
+    cfg = save_app_preset_as({**validate_config({}), "font_size": 50}, "tmp")
+    own = cfg["app_presets"].pop("tmp")
+    cfg["app_presets"]["video-nl-es"] = own
+    cfg["app_preset"] = "video-nl-es"
+
+    out = validate_config(cfg)
+    assert out["app_presets"]["video-nl-es"]["language"] == "nl"
+    assert out["app_presets"]["video-nl-es-usuario"] == own
+    assert out["app_preset"] == "video-nl-es-usuario"
+    # Estable: la siguiente validación no vuelve a renombrar nada.
+    assert set(validate_config(out)["app_presets"]) == set(out["app_presets"])
+
+    # Un segundo choque no pisa el ya rescatado.
+    out["app_presets"]["video-nl-es"] = {**own, "font_size": 60}
+    again = validate_config(out)["app_presets"]
+    assert again["video-nl-es-usuario"]["font_size"] == 50
+    assert again["video-nl-es-usuario-2"]["font_size"] == 60

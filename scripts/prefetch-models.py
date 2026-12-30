@@ -8,7 +8,7 @@ dispare una descarga de gigas en caliente. Los modelos se derivan del catálogo
 Tres procedencias distintas, cada una con el mismo código que usa la app:
 `faster_whisper.download_model` para el reconocimiento, `snapshot_download` para
 NLLB, y descarga del ZIP de Marian + `ct2-opus-mt-converter` para Opus-MT. La
-conversión de Opus-MT baja ~2,5 GB de ZIP y deja ~685 MB en disco; se hace aquí y
+conversión de Opus-MT baja ~6 GB de ZIP y deja ~1,6 GB en disco; se hace aquí y
 no en caliente porque tarda ~90 s.
 """
 
@@ -23,10 +23,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.asr.opusmt import OpusMtModel  # noqa: E402
+from src.asr.opusmt import OPUS_MT_REGISTRY, OpusMtModel  # noqa: E402
 from src.asr.opusmt import convert_model, is_model_ready
 from src.asr.opusmt import required_models as opus_models_for  # noqa: E402
-from src.asr.translate import is_opus_mt_model, resolve_translator_model_id  # noqa: E402
+from src.asr.translate import (  # noqa: E402
+    TRANSLATOR_MODEL_600M,
+    is_opus_mt_model,
+    resolve_translator_model_id,
+)
 from src.config import factory_app_presets  # noqa: E402
 
 
@@ -43,8 +47,12 @@ def required_models() -> tuple[list[str], list[str], list[OpusMtModel]]:
             continue
         model = str(snapshot.get("translator_model") or "")
         if is_opus_mt_model(model):
-            opus_languages.append(str(snapshot.get("language") or ""))
-            continue
+            language = str(snapshot.get("language") or "")
+            if language in OPUS_MT_REGISTRY:
+                opus_languages.append(language)
+                continue
+            # Sin Opus-MT para ese idioma, `create_translator` usa NLLB-600M.
+            model = TRANSLATOR_MODEL_600M
         repo = resolve_translator_model_id(model)
         if repo and repo not in nllb:
             nllb.append(repo)

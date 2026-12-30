@@ -268,7 +268,7 @@ def translator_fingerprint(config: dict[str, Any]) -> tuple[bool, str, str, str]
 def create_translator(config: dict[str, Any]) -> Translator:
     """Factory: Null si traducción OFF; si no, el motor que pida `translator_model`.
 
-    Si se pide Opus-MT pero el idioma fuente no tiene modelo (japonés, árabe…),
+    Si se pide Opus-MT pero el idioma fuente no tiene modelo (japonés, coreano…),
     se cambia automáticamente a NLLB para que al menos traduzca.
     """
     if not bool(config.get("translation_enabled", False)):

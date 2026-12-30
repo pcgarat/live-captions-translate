@@ -129,13 +129,21 @@ def _common_prefix(strings: list[str]) -> str:
     return prefix
 
 
+# Signos que van dentro de palabra: «într-un», «l'escola», «Türkiye'nin», «col·legi».
+_WORD_JOINERS = frozenset("'’-‑·")
+
+
 def _is_word_char(char: str) -> bool:
-    """Alfanumérico o marca combinante.
+    """Alfanumérico, marca combinante o signo que une partes de una palabra.
 
     En devanagari las vocales dependientes y el virama («ी», «्») son marcas, no
     letras: con solo `isalnum()` se confirmaría «हिन्द» a mitad de «हिन्दी».
     """
-    return char.isalnum() or unicodedata.category(char).startswith("M")
+    return (
+        char.isalnum()
+        or char in _WORD_JOINERS
+        or unicodedata.category(char).startswith("M")
+    )
 
 
 def _safe_commit_prefix(prefix: str, hypotheses: list[str]) -> str:
